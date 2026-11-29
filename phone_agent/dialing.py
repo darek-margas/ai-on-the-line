@@ -94,23 +94,36 @@ def dial_digits(phone: str) -> str:
 def normalize_number(phone: str, rules: DialRules | None = None) -> str:
     """The number to dial, in the form the PBX expects, or ValueError if the
     rules don't allow it."""
-    rules = rules or DialRules()
-    number = _normalize(phone, rules)
+    return _checked(phone, rules or DialRules())[0]
+
+
+def number_identity(phone: str, rules: DialRules | None = None) -> str:
+    """The destination itself, however it was typed: with DIAL_LOCAL_AREA_CODE=02,
+    "5550 1234" and "02 5550 1234" are both 0255501234. Approvals are remembered
+    by this; the PBX gets normalize_number(). ValueError as normalize_number."""
+    return _checked(phone, rules or DialRules())[1]
+
+
+def _checked(phone: str, rules: DialRules) -> tuple[str, str]:
+    number, full = _normalize(phone, rules)
     if rules.block_pattern:
-        # However it was written: "+61 491 570 156" is the blocked 0491570156.
-        forms = {dial_digits(phone).lstrip("+"), number.lstrip("+")}
+        # However it was written: "+61 491 570 156" is the blocked 0491570156, and
+        # so is a local number typed without its area code.
+        forms = {dial_digits(phone).lstrip("+"), number.lstrip("+"), full.lstrip("+")}
         try:
-            parsed = phonenumbers.parse(number, rules.country.upper())
+            parsed = phonenumbers.parse(full, rules.country.upper())
             forms.add(re.sub(r"\D", "", phonenumbers.format_number(parsed, PhoneNumberFormat.NATIONAL)))
             forms.add(re.sub(r"\D", "", phonenumbers.format_number(parsed, PhoneNumberFormat.E164)))
         except phonenumbers.NumberParseException:
             pass  # an extension
         if any(re.fullmatch(rules.block_pattern, form) for form in forms):
             raise ValueError(f"won't dial {phone!r}: the dialling rules allow {rules.describe()}")
-    return number
+    return number, full
 
 
-def _normalize(phone: str, rules: DialRules) -> str:
+def _normalize(phone: str, rules: DialRules) -> tuple[str, str]:
+    """The number as the PBX gets it, and in full (the same, unless it was typed
+    without its area code)."""
     region = rules.country.upper()
     digits = dial_digits(phone)
     refuse = f"won't dial {phone!r}: the dialling rules allow {rules.describe()}"
@@ -121,9 +134,9 @@ def _normalize(phone: str, rules: DialRules) -> str:
         raise ValueError(f"won't dial {phone!r}: behind an outside-line prefix it is an emergency number "
                          "(if it's a real extension, list it in DIAL_ALLOW_PATTERN)")
     if is_extension(digits, rules):
-        return digits
+        return digits, digits
     if listed:
-        return digits.lstrip("+")
+        return digits.lstrip("+"), digits.lstrip("+")
 
     def parse(text: str):
         try:
@@ -137,7 +150,7 @@ def _normalize(phone: str, rules: DialRules) -> str:
         # "5550 1234" in Sydney: valid as (02) 5550 1234, dialled as typed.
         with_area = parse(rules.local_area_code + digits)
         if with_area is not None and _type_allowed(with_area, rules):
-            return digits
+            return digits, _dialled(with_area, rules)
     if number is None:
         # Some apps save numbers as 61... without the +.
         number = parse("+" + digits) if not digits.startswith("+") else None
@@ -150,9 +163,16 @@ def _normalize(phone: str, rules: DialRules) -> str:
         raise ValueError(refuse)
     if not _type_allowed(number, rules):
         raise ValueError(refuse)
+    return _dialled(number, rules), _dialled(number, rules)
+
+
+def _dialled(number, rules: DialRules) -> str:
+    region = rules.country.upper()
     if rules.dial_format == "e164":
         return phonenumbers.format_number(number, PhoneNumberFormat.E164)
-    if number.country_code != home:
+    # By country code, not by country: within a shared code (+1 876 from the US)
+    # the national form is what the network takes.
+    if number.country_code != phonenumbers.country_code_for_region(region):
         return re.sub(r"\D", "", phonenumbers.format_out_of_country_calling_number(number, region))
     return re.sub(r"\D", "", phonenumbers.format_number(number, PhoneNumberFormat.NATIONAL))
 

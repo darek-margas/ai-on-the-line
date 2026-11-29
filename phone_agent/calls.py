@@ -17,7 +17,7 @@ from .ari import Ari
 from .config import Config
 from .db import Database
 from .dialog import Brief, Dialog
-from .dialing import is_extension, normalize_number
+from .dialing import is_extension, normalize_number, number_identity
 from .inbound import PROFILES
 from .notify import email_call, wants_email
 from .session import (BEAR_WITH_ME, FILLERS, RECORDING_NOTICE, CallSession, opening_lines, split_sentences,
@@ -70,6 +70,7 @@ class CallState:
     # The owner hung up or cancelled. Separate from outcome, which is written
     # once: a call that already has one (the model said goodbye) still stops.
     cancel_requested: bool = False
+    unsaved: bool = False  # the last save failed: the record is only in memory
 
     def add_transcript(self, who: str, text: str, at: float | None = None) -> bool:
         """at: when the line was said (time.time()), if not now. A line that began
@@ -100,7 +101,19 @@ class CallState:
 
     def changed(self) -> None:
         t0 = time.monotonic()
-        self.db.save_call(self.to_row())
+        try:
+            self.db.save_call(self.to_row())
+        except Exception:
+            # A full disk or a broken database must not stop a call or its
+            # clean-up: the line and the slot are given back whatever happens
+            # to the record.
+            if not self.unsaved:
+                log.exception("call %s: couldn't save it; its record stays in memory until a restart", self.id)
+            self.unsaved = True
+            return
+        if self.unsaved:
+            log.warning("call %s: saved again", self.id)
+            self.unsaved = False
         took = time.monotonic() - t0
         if took > SLOW_SAVE_SECONDS:
             # Saved on the event loop: a slow disk under DATA_DIR is heard as a gap in a live call.
@@ -147,8 +160,8 @@ class CallManager:
         """Queue an outgoing call. It may first wait for the owner's approval
         (CALL_APPROVAL) and for run_at. approved_by: who already approved it.
         max_seconds: this call's time limit, if not MAX_CALL_SECONDS."""
-        number = normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
-        why = approved_by or self.auto_approval(number)
+        normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
+        why = approved_by or self.auto_approval(phone)
         call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db)
         call.schedule = {
             "run_at": run_at,
@@ -161,6 +174,9 @@ class CallManager:
         call.status = "awaiting_approval" if not why else "scheduled" if run_at and run_at > time.time() else "queued"
         self.calls[call.id] = call
         call.changed()
+        if call.unsaved:
+            del self.calls[call.id]
+            raise RuntimeError("can't save calls (see the agent's log): not placing one whose result would be lost")
         self._spawn(call)
         return call
 
@@ -169,7 +185,7 @@ class CallManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def auto_approval(self, number: str) -> str | None:
+    def auto_approval(self, phone: str) -> str | None:
         """Why a call to this number needs no approval, or None if it does."""
         mode = self.cfg.call_approval
         if mode == "off":
@@ -177,17 +193,23 @@ class CallManager:
         if mode == "all":
             return None
         rules = self.cfg.dial_rules
-        if is_extension(number, rules):
+        if is_extension(phone, rules):
             return "internal extension"
+        try:
+            # However it was typed: an approval for 02 5550 1234 covers 5550 1234.
+            number, dialled = number_identity(phone, rules), normalize_number(phone, rules)
+        except ValueError:
+            return None
         listed = set()
         for entry in self.cfg.approved_numbers:
             try:
-                listed.add(normalize_number(entry, rules))
+                listed.add(number_identity(entry, rules))
             except ValueError:
                 pass
         if number in listed:
             return "in APPROVED_NUMBERS"
-        if self.db.number_approved(number):
+        # As dialled too: how a number typed without its area code used to be remembered.
+        if self.db.number_approved(number) or self.db.number_approved(dialled):
             return "number approved before"
         return None
 
@@ -199,7 +221,7 @@ class CallManager:
         run_at = call.schedule.get("run_at")
         call.status = "scheduled" if run_at and run_at > time.time() else "queued"
         if remember and self.cfg.call_approval == "new_numbers":
-            self.db.approve_number(normalize_number(call.phone, self.cfg.dial_rules), call.id)
+            self.db.approve_number(number_identity(call.phone, self.cfg.dial_rules), call.id)
         call.changed()
         call.wake.set()
         return True
@@ -304,12 +326,12 @@ class CallManager:
         task.add_done_callback(self._tasks.discard)
         return call
 
-    async def _watch_inbound(self, call: CallState) -> None:
+    async def _warm_inbound(self, call: CallState) -> None:
         # Warm up while our greeting plays, so their first answer isn't slow.
         model, whisper = await asyncio.gather(
             asyncio.wait_for(self.inbound_dialog.warm_up(call.brief), WARM_UP_SECONDS),
             self.speech.transcribe(bytes(self.speech.rate)), return_exceptions=True)
-        if isinstance(model, BaseException):
+        if isinstance(model, BaseException) and not call.done.is_set():
             # Out of credit, Ollama down: the caller hears the greeting, then the
             # pre-rendered apology as soon as they speak, not dead air.
             log.warning("call %s: dialog model unavailable: %r", call.id, model)
@@ -317,6 +339,13 @@ class CallManager:
             call.error = f"dialog LLM unavailable: {model!r}"
         if isinstance(whisper, BaseException):
             log.warning("call %s: Whisper warm-up failed: %r", call.id, whisper)
+
+    async def _watch_inbound(self, call: CallState) -> None:
+        # Beside the wait for the audio, not before it: a model that takes minutes
+        # to load would otherwise hold the line of a call that never connected.
+        warming = asyncio.create_task(self._warm_inbound(call))
+        self._tasks.add(warming)
+        warming.add_done_callback(self._tasks.discard)
         try:
             await asyncio.wait_for(call.connected.wait(), INBOUND_CONNECT_SECONDS)
         except TimeoutError:
@@ -346,7 +375,9 @@ class CallManager:
         still waiting, queued or on the line can't be deleted; hang it up or
         reject it first. The PBX keeps its own recording."""
         call = self.calls.get(call_id)
-        if call is not None and call.status not in FINAL_STATUSES:
+        # Wrapped up, not just in a final status: a call still being wrapped up
+        # saves itself once more and would bring the deleted row back.
+        if call is not None and not call.done.is_set():
             return False
         self.calls.pop(call_id, None)
         return self.db.delete_call(call_id) or call is not None
@@ -429,8 +460,9 @@ class CallManager:
             self._slots.release()
 
     def _forget(self, call: CallState) -> None:
-        """An ended call lives in SQLite only; get() reads it from there."""
-        if self.calls.get(call.id) is call:
+        """An ended call lives in SQLite only; get() reads it from there. One
+        that couldn't be saved stays here, or its result would be gone."""
+        if self.calls.get(call.id) is call and not call.unsaved:
             del self.calls[call.id]
 
     async def _dial(self, call: CallState) -> None:
@@ -548,7 +580,6 @@ class CallManager:
         call.started = time.time()
         call.recording = f"phone-agent/{call.id}.wav"
         call.connected.set()
-        call.changed()
 
         inbound = call.brief.direction == "inbound"
         send_dtmf = None
@@ -572,6 +603,7 @@ class CallManager:
             send_dtmf=send_dtmf,
         )
         try:
+            call.changed()
             await session.run()
         finally:
             call.status = "failed" if call.error and not call.transcript else "finished"

@@ -13,10 +13,10 @@ The same goes for a number that would still reach one. On a PBX that takes 0 or 
 | `DIAL_COUNTRY` | `AU` | Your country, as a two-letter code. Numbers without a `+` are read as numbers in this country. |
 | `DIAL_ALLOW` | `fixed_line,mobile,toll_free` | Number types to allow. Also available: `shared_cost` (Australian 13/1300), `premium`, `voip`, `personal`, `uan`. |
 | `DIAL_INTERNATIONAL` | `false` | Allow numbers in other countries (still limited to the types above). A country that shares your calling code counts as another country: Kazakhstan from Russia, Jersey from the UK, Jamaica from the US. |
-| `DIAL_LOCAL_AREA_CODE` | empty | Accept numbers without an area code, e.g. `02` for Sydney. They're checked with it and dialled as given. |
+| `DIAL_LOCAL_AREA_CODE` | empty | Accept numbers without an area code, e.g. `02` for Sydney. They're checked with it and dialled as given. Blocking and remembered approvals go by the full number, so `5550 1234` and `02 5550 1234` are the same destination. |
 | `DIAL_EXTENSIONS` | `[1-9]\d{1,4}` | Internal extensions (regex), dialled as given. Empty to allow none. A public short number that fits the pattern (1223 in Australia, 101 in the UK, 988 in the US) is not treated as an extension. |
 | `DIAL_ALLOW_PATTERN` | empty | Extra numbers to allow (regex on the digits), e.g. a short code your PBX handles. |
-| `DIAL_BLOCK_PATTERN` | empty | Numbers to refuse even if the rules above allow them. Matched against the number however it was written: `0491570156` also blocks `+61 491 570 156`. |
+| `DIAL_BLOCK_PATTERN` | empty | Numbers to refuse even if the rules above allow them. Matched against the number however it was written: `0491570156` also blocks `+61 491 570 156`, and `0255501234` blocks `5550 1234` typed without its area code. |
 | `DIAL_FORMAT` | `national` | What the PBX gets: `national` (`0491570156`, international as `0011…` from Australia) or `e164` (`+61491570156`). |
 
 Patterns match the whole number, digits only (a leading `+` is dropped before matching).

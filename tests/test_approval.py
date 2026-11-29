@@ -232,6 +232,8 @@ def test_deleting_an_ended_call(tmp_path):
     assert "Delete call" not in client.get(f"/calls/{call.id}", headers=as_owner).text  # still waiting
     assert client.post(f"/calls/{call.id}/delete", headers=as_owner).status_code == 409
     manager.reject(call.id)
+    assert client.post(f"/calls/{call.id}/delete", headers=as_owner).status_code == 409  # not wrapped up yet
+    loop.run_until_complete(asyncio.wait_for(call.done.wait(), 2))
     assert "Delete call" not in client.get(f"/calls/{call.id}", headers=as_claude).text
     assert client.post(f"/calls/{call.id}/delete", headers=as_claude).status_code == 403
     page = client.get(f"/calls/{call.id}", headers=as_owner).text

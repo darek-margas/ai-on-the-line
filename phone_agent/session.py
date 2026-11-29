@@ -466,7 +466,8 @@ class CallSession:
         # and the next person to speak gets our introduction at once.
         self._on_hold_flag = False
         self._farewell_said = False  # incoming calls: we said goodbye and wait for them to hang up
-        self._streamed_at = 0.0  # when the current reply's first streamed sentence went out
+        self._streamed_at = 0.0  # when the current reply's first streamed sentence arrived
+        self._streamed_out = False  # that sentence has been rendered and is playing
         # They often pause mid-thought ("...back in two weeks." ... "so I can't help
         # you."). If they carry on before our reply has started, it's dropped and
         # one reply covers everything they said.
@@ -1001,7 +1002,7 @@ class CallSession:
         call = self.call
         turn = None
         for attempt, limit in enumerate(() if call.dialog_down else TURN_TIMEOUTS):
-            self._streamed_at = 0.0
+            self._streamed_at, self._streamed_out = 0.0, False
             try:
                 t0 = time.monotonic()
                 turn = await self._turn_within(event, limit)
@@ -1068,6 +1069,17 @@ class CallSession:
         pending = asyncio.create_task(
             self.dialog.next_turn(call.brief, list(call.transcript), dict(call.answers), INTRO_EVENT, list(call.notes))
         )
+        try:
+            return await self._ask_after_intro(pending)
+        finally:
+            # They spoke, hung up, or the call is being stopped: the request must
+            # not run on after a call that has been wrapped up.
+            if not pending.done():
+                pending.cancel()
+                await settle([pending], f"call {call.id} first question")
+
+    async def _ask_after_intro(self, pending: asyncio.Task) -> bool:
+        call = self.call
         while True:
             await self._wait_drained(timeout=30)
             item = await self._next_utterance(INTRO_PAUSE_SECONDS)
@@ -1082,7 +1094,6 @@ class CallSession:
             if item is None or item is HANGUP or len(item) < 4 or await item[3]:
                 break
         if item is not None:
-            pending.cancel()
             self.utterances.put_nowait(item)  # they spoke (or hung up): the main loop handles it
             return False
         try:
@@ -1205,9 +1216,12 @@ class CallSession:
             self._heard_over_us = bool(overlapped_line)
         return text
 
-    async def _listen(self, pcm: bytes, overlapped_line: str | None) -> str:
+    async def _listen(self, pcm: bytes, overlapped_line: str | None, paused: float | None = None) -> str:
         """What they said: "" for noise, our own echo, or a reaction while we
-        spoke. Settles a paused line: dropped for words, resumed for anything else."""
+        spoke. paused: the pause this sound caused (its _paused_at), which the
+        verdict settles: dropped for words, resumed for anything else. Only
+        that pause: by the time Whisper answers, the line may have resumed and
+        another sound paused a later one."""
         text = ""
         if len(pcm) >= self.frame_bytes * MIN_UTTERANCE_MS // ass.FRAME_MS:
             t0 = time.monotonic()
@@ -1226,7 +1240,7 @@ class CallSession:
             log.info("call %s: reaction while we spoke, not an answer", self.call.id)
             log.debug("call %s: reaction was %r", self.call.id, text)
             text = ""
-        if self._paused_at is not None:
+        if paused is not None and self._paused_at == paused:
             if text:
                 self._interrupt()
             else:
@@ -1293,6 +1307,7 @@ class CallSession:
             self._since_press, self._last_heard = None, ""
             self._speaking_line = sentence
             self._last_said_at = time.monotonic()
+            self._streamed_out = True
             self._play(pcm)
             return
         who, text = self.call.transcript[-1]
@@ -1360,7 +1375,7 @@ class CallSession:
                 # It paused our line. Whoever reads utterances may be busy (waiting for
                 # the introduction to play out, or for the rest of a streamed reply), so
                 # judge it now: noise must not leave the line paused until it's dropped.
-                judging = asyncio.ensure_future(self._listen(utterance, self._overlapped_line))
+                judging = asyncio.ensure_future(self._listen(utterance, self._overlapped_line, self._paused_at))
                 self._judging.add(judging)
                 judging.add_done_callback(self._judged)
                 self.utterances.put_nowait((utterance, self._overlapped_line, self._speech_began, judging))
@@ -1399,10 +1414,11 @@ class CallSession:
             self._paused_at = time.monotonic()
         pending = self._pending_turn
         only_filler = bool(self._frames) and self._filler
-        if pending is not None and not pending.done() and not self._streamed_at and (not self._frames or only_filler):
+        if pending is not None and not pending.done() and not self._streamed_out and (not self._frames or only_filler):
             # Still working out our reply and nothing of it played yet (at most a
             # "let me think"): they're carrying on. Drop the filler and the reply,
-            # or it would start up over them.
+            # or it would start up over them. That holds while the first sentence
+            # is being rendered too: words that have arrived aren't words said.
             if only_filler:
                 self._frames.clear()
                 self._paused_at = None

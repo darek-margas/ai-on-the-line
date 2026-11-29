@@ -25,7 +25,7 @@ from .calls import FINAL_STATUSES, CallManager
 from .config import Config
 from .credit import SPOKEN_CREDIT, credit_line, with_credit
 from .db import Database
-from .dialing import normalize_number
+from .dialing import number_identity
 from .dialog import DEFAULT_MUST_NOT, Brief, Dialog, held_back_leaks
 from .sample import call_sample
 from .speech import Speech
@@ -509,7 +509,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 log.info("approved number removed by the owner")
             elif form.get("add"):
                 try:
-                    db.approve_number(normalize_number(form["add"], cfg.dial_rules), "")
+                    db.approve_number(number_identity(form["add"], cfg.dial_rules), "")
                     log.info("approved number added by the owner")
                 except ValueError as exc:
                     error = str(exc)
