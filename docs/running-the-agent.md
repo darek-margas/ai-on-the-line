@@ -52,6 +52,8 @@ The compose file brings its own Piper with the Jenny voice, pinned to one image 
 
 Names Piper says wrongly can be respelled: `TTS_PRONOUNCE=Siobhan=Shivawn,Nguyen=Win`.
 
+A shared Whisper can go cold. Mine answers in about 300 ms, but after most of a day without use the next line took 8 seconds, and I couldn't see why from the agent's side: an hour idle, a new client and a change of language all left it fast. Outgoing calls wait for a warm-up before they dial. An incoming call only has the length of the greeting, so the caller's first answer waits. `STT_KEEP_WARM_SECONDS=600` has the agent transcribe half a second of silence every ten minutes while no call is on. It logs a warning when that takes more than 2 seconds, which means the interval is too long or the cause is something a ping doesn't fix. Off by default.
+
 A speech server that stops answering doesn't hold a call. Before dialling, Whisper and Piper each get 30 seconds, because a cold Whisper can take 20. During a call, recognition gets 12 seconds and speech 10. Past that the agent says its pre-rendered goodbye, the one it uses when the model fails, and ends the call as `technical_failure`. The goodbye was rendered before the call, so it plays even with Piper gone.
 
 ## The model

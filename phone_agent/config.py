@@ -97,6 +97,9 @@ class Config:
     export_spoken_credit: bool = True
     credit_voice: str = "Jenny (Dioco)"
     # The call screener tells callers the call is recorded (in its greeting).
+    # Transcribe half a second of silence this often, so a Whisper shared with
+    # other things hasn't gone cold when someone rings. 0 = off.
+    stt_keep_warm_seconds: int = 0
     screener_recording_notice: bool = True
     # Outgoing calls: when their recorded announcement says the call is recorded,
     # say ours is too (per call: place_call's recording_notice).
@@ -146,6 +149,7 @@ class Config:
             ring_timeout_seconds=int(_env("RING_TIMEOUT_SECONDS", "45")),
             stt=_host_port(_env("WYOMING_STT", "localhost:10300"), 10300),
             stt_language=_env("STT_LANGUAGE", "en"),
+            stt_keep_warm_seconds=_keep_warm(_env("STT_KEEP_WARM_SECONDS", "0")),
             tts=_host_port(_env("WYOMING_TTS", "localhost:10200"), 10200),
             tts_voice=_env("TTS_VOICE", ""),
             tts_pronounce=dict(
@@ -184,6 +188,13 @@ class Config:
             public_url=_env("PUBLIC_URL", f"http://localhost:{_env('HTTP_PORT', '8090')}").rstrip("/"),
             **_approval(),
         )
+
+
+def _keep_warm(value: str) -> int:
+    seconds = int(value or 0)
+    if seconds < 0:
+        raise SystemExit("STT_KEEP_WARM_SECONDS can't be negative; 0 turns it off")
+    return max(seconds, 30) if seconds else 0  # more often than that is a load test
 
 
 def _email_calls() -> str:

@@ -828,6 +828,9 @@ async def main() -> None:
     log.info("AudioSocket listening on %s:%s", *cfg.audiosocket_bind)
     # Ollama only; runs in the background. Keep the tasks referenced so they aren't collected.
     preloads = [asyncio.create_task(d.preload()) for d in dict.fromkeys((dialog, inbound_dialog))]  # noqa: F841
+    if cfg.stt_keep_warm_seconds:
+        log.info("keeping Whisper warm every %d s", cfg.stt_keep_warm_seconds)
+        warming = asyncio.create_task(manager.keep_stt_warm(cfg.stt_keep_warm_seconds))  # noqa: F841
     app = mcp.streamable_http_app(host=cfg.http_host)
     if cfg.api_token or cfg.approval_token:
         global SIGN_OUT

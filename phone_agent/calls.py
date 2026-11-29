@@ -37,6 +37,7 @@ AUDIOSOCKET_HELLO_SECONDS = 5  # Asterisk sends the call's UUID at once; a silen
 # ended) or forged.
 CONNECTABLE_STATUSES = {"dialing", "ringing"}
 WARM_UP_SECONDS = 300  # a cold Ollama load takes minutes; longer than this, it's stuck
+COLD_STT_SECONDS = 2.0  # half a second of silence takes a warm Whisper a fraction of this
 
 
 @dataclass
@@ -355,6 +356,27 @@ class CallManager:
             call.changed()
             call.done.set()
             self._forget(call)
+
+    async def keep_stt_warm(self, every: float) -> None:
+        """STT_KEEP_WARM_SECONDS. A Whisper that also serves other things can go
+        cold after hours without use (ours took 8 s for its next line instead of
+        0.3 s). An incoming call warms it up while the greeting plays, which is
+        too short for that. Not while a call is on: calls keep it warm themselves."""
+        while True:
+            if not any(c.status in CONNECTABLE_STATUSES or c.status == "connected" for c in self.calls.values()):
+                t0 = time.monotonic()
+                try:
+                    await self.speech.transcribe(bytes(self.speech.rate))
+                except Exception as exc:
+                    log.warning("keeping Whisper warm: it didn't answer: %r", exc)
+                else:
+                    took = time.monotonic() - t0
+                    if took > COLD_STT_SECONDS:
+                        log.warning("Whisper had gone cold: %.1f s for half a second of silence "
+                                    "(every %.0f s may be too far apart)", took, every)
+                    else:
+                        log.debug("Whisper is warm: %.0f ms", took * 1000)
+            await asyncio.sleep(every)
 
     def get(self, call_id: str) -> dict[str, Any] | None:
         if call_id in self.calls:
