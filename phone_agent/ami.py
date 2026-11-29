@@ -15,6 +15,18 @@ DIGIT_MS = 250
 GAP_SECONDS = 0.15
 
 
+class DtmfFailed(RuntimeError):
+    """sent: how many of the digits went out (or may have) before it failed."""
+
+    def __init__(self, sent: int, cause: Exception):
+        super().__init__(f"after {sent} digit(s): {cause!r}")
+        self.sent = sent
+
+
+# The request reached the PBX and the answer was lost: the key may have been pressed.
+MAYBE_SENT = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+
+
 class Ami:
     def __init__(self, url: str, user: str, password: str):
         self.url = url
@@ -47,6 +59,11 @@ class Ami:
             raise RuntimeError(f"AMI {fields.get('action')} failed: {text.strip()[:200]}")
 
     async def play_dtmf(self, channel: str, digits: str) -> None:
-        for digit in digits:
-            await self._action(action="PlayDTMF", channel=channel, digit=digit, duration=str(DIGIT_MS))
+        for i, digit in enumerate(digits):
+            try:
+                await self._action(action="PlayDTMF", channel=channel, digit=digit, duration=str(DIGIT_MS))
+            except Exception as exc:
+                # A key pressed twice picks the wrong option; a key not pressed only
+                # makes the menu ask again. So one in doubt counts as pressed.
+                raise DtmfFailed(i + 1 if isinstance(exc, MAYBE_SENT) else i, exc) from exc
             await asyncio.sleep(DIGIT_MS / 1000 + GAP_SECONDS)

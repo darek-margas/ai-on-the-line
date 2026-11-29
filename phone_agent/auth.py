@@ -13,7 +13,7 @@ import hmac
 import html
 import logging
 from http.cookies import SimpleCookie
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +54,15 @@ class TokenAuth:
         if path == "/logout":  # forget the cookie, e.g. to switch between the two tokens
             return await _respond(send, 303, b"", [(b"location", b"/login"),
                                                    (b"set-cookie", f"{COOKIE}=; Path=/; HttpOnly; Max-Age=0".encode())])
+        if (scope["method"] not in ("GET", "HEAD", "OPTIONS") and b"authorization" not in headers
+                and b"cookie" in headers and _cross_site(headers)):
+            # The cookie is sent by the browser on its own, so a page somewhere else
+            # could post "approve" with it. SameSite stops other sites; this also stops
+            # another service on the same host, which counts as the same site.
+            log.warning("Refused %s %s: sent from another site (%s)", scope["method"], path,
+                        headers.get(b"origin", b"no Origin").decode(errors="replace"))
+            return await _respond(send, 403, b"This form was sent from another site. Open the page here and try again.",
+                                  [(b"content-type", b"text/plain; charset=utf-8")])
         presented = self._presented(headers)
         if self._valid(presented):
             scope.setdefault("state", {})["approver"] = self._approver(presented)
@@ -102,6 +111,19 @@ class TokenAuth:
                 "<button>Sign in</button></form>")
         await _respond(send, 401 if error else 200, page("Sign in", form).encode(),
                        [(b"content-type", b"text/html; charset=utf-8")])
+
+
+def _cross_site(headers: dict[bytes, bytes]) -> bool:
+    """A browser request that didn't come from one of our own pages. Clients
+    that aren't browsers send neither header and pass."""
+    fetch_site = headers.get(b"sec-fetch-site")
+    if fetch_site:  # the browser's own word for it; only sent over https or to localhost
+        return fetch_site not in (b"same-origin", b"none")
+    origin = headers.get(b"origin", b"").decode(errors="replace")
+    if not origin:
+        return False
+    host = (headers.get(b"x-forwarded-host") or headers.get(b"host", b"")).decode(errors="replace")
+    return urlsplit(origin).netloc.lower() != host.split(",")[0].strip().lower()
 
 
 async def _respond(send, status: int, body: bytes, headers: list[tuple[bytes, bytes]]):

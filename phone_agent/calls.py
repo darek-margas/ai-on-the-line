@@ -26,6 +26,8 @@ from .speech import Speech
 
 log = logging.getLogger(__name__)
 
+SLOW_SAVE_SECONDS = 0.02  # one audio frame
+
 FINAL_STATUSES = {"finished", "not_answered", "failed", "cancelled"}
 PENDING_STATUSES = {"awaiting_approval", "scheduled"}  # not dialling yet, hold no slot
 INBOUND_CONNECT_SECONDS = 30  # registered incoming call whose audio never arrives
@@ -97,7 +99,12 @@ class CallState:
             self.outcome = outcome
 
     def changed(self) -> None:
+        t0 = time.monotonic()
         self.db.save_call(self.to_row())
+        took = time.monotonic() - t0
+        if took > SLOW_SAVE_SECONDS:
+            # Saved on the event loop: a slow disk under DATA_DIR is heard as a gap in a live call.
+            log.warning("call %s: saving took %.0f ms; is DATA_DIR on slow storage?", self.id, took * 1000)
 
     def to_row(self) -> dict[str, Any]:
         return {

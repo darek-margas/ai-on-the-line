@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# Pinned by digest so a rebuild of the same commit gives the same image.
+# Dependabot proposes the newer digest.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 DATA_DIR=/data
 WORKDIR /app

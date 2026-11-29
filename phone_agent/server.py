@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import os
+import pathlib
 import re
 import time
 from datetime import datetime
@@ -610,15 +611,16 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         path = os.path.join(cfg.recordings_dir, call["recording"])
         if not os.path.isfile(path):
             return Response(status_code=404)
-        with open(path, "rb") as f:
-            wav = f.read()
+        # A long recording is tens of megabytes: reading and rewriting it here
+        # would stall the audio of a call in progress.
+        wav = await asyncio.to_thread(pathlib.Path(path).read_bytes)
         spoken = None
         if cfg.export_spoken_credit:
             try:
                 spoken = await speech.synthesize(SPOKEN_CREDIT)
             except Exception:
                 log.warning("spoken credit unavailable; download has the metadata credit only", exc_info=True)
-        body = with_credit(wav, credit_line(cfg.credit_voice), spoken, speech.rate)
+        body = await asyncio.to_thread(with_credit, wav, credit_line(cfg.credit_voice), spoken, speech.rate)
         day = when(call["started"] or call["created"], "%Y-%m-%d")
         name = f"ai-on-the-line-{day}-{call['id'][:8]}.wav"
         return Response(body, media_type="audio/wav", headers={"Content-Disposition": f"attachment; filename={name}"})

@@ -131,6 +131,8 @@ Approving can remember the number (`new_numbers`, the default once the token is 
 
 Port 8090 also serves a few pages for people. The first visit asks for the API token and sets a cookie, so the call links in Claude's reports open straight away after that.
 
+The buttons on these pages (approve, reject, delete, the approved-numbers list) only work from the page itself. A form sent with the cookie from any other address is refused, including another service on the same machine. Behind a reverse proxy over plain HTTP, the proxy has to pass the `Host` header through or set `X-Forwarded-Host`, or the agent can't tell its own pages from someone else's and refuses the buttons. Over HTTPS the browser says where a form came from and no proxy setting is needed.
+
 - **`/`**, the call list: every call, newest first, with direction, who, length and result. It refreshes itself.
 - **`/calls/<id>`**, one call: the goal, the answers or message, notes and the full transcript. While a call is live, the page refreshes and the transcript grows. A call waiting for approval shows its brief and, when you're signed in with the approval token, Approve and Reject. A call that has ended has a Delete call button at the bottom, which asks first and removes the call from the list for good: transcript, answers and notes. The PBX's own recording isn't touched. With `APPROVAL_TOKEN` set, only that token sees the button.
 - **`/test`**, a form for trying the agent without Claude: a number or extension, an opening line and one question per line. Extensions can be called any time; outside numbers only within calling hours. Signed in with the approval token, calls from the form count as approved.

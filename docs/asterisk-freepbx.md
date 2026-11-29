@@ -97,7 +97,7 @@ AMI_USER=phoneagent
 AMI_PASSWORD=<password>
 ```
 
-Without AMI the agent falls back to in-band tones.
+Without AMI the agent falls back to in-band tones. If AMI fails part-way through a longer number, only the keys that didn't go out are played as tones, so nothing is pressed twice.
 
 ## 4. The outbound dialplan
 

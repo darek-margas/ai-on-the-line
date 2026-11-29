@@ -45,6 +45,7 @@ GREETING_PAUSE_SECONDS = 5.0
 # full stop, which it often does on a complete sentence.
 CONTINUE_SECONDS = 1.5
 TRAILING_OFF_SECONDS = 2.5
+UNBROKEN_CUTS = 2  # utterances in a row cut at the VAD's limit: music, not someone's sentence
 MID_SENTENCE_MAX_SECONDS = 25  # longest we wait for a sentence they're in the middle of (VAD cuts at 20 s)
 LONE_THANKS_SECONDS = 10.0  # a bare "Thank you." later than this after our question is Whisper hearing noise
 AFTER_GOODBYE_SECONDS = 2.0  # listen after our goodbye before hanging up
@@ -99,6 +100,9 @@ START_MS_IDLE = 120
 START_MS_SPEAKING = 300
 # Speech this long while we're paused is a real interruption, whatever it says.
 BARGE_IN_CONFIRM_SECONDS = 1.5
+# A sound that ended sooner is judged by what Whisper makes of it. If no verdict
+# comes (Whisper is slow), carry on speaking rather than leave the line silent.
+BARGE_IN_GIVE_UP_SECONDS = 5.0
 
 
 HOW_ARE_YOU_REPLY = "I'm good, thanks for asking!"
@@ -288,6 +292,13 @@ def hold_noise(text: str) -> bool:
             or (bool(words) and all(w in HOLD_NOISE_WORDS for w in words)))
 
 
+def runs_on(heard: list[str], cuts: int) -> bool:
+    """Sound that isn't a sentence about to end: nothing but hold noise so far,
+    or no pause for UNBROKEN_CUTS utterances the VAD had to cut (40 s)."""
+    said = [h for h in heard if h]
+    return cuts >= UNBROKEN_CUTS or (bool(said) and all(hold_noise(h) for h in said))
+
+
 def is_hold_sound(text: str) -> bool:
     """'Beep. Beep.' / 'Music.' / '♪♪': Whisper's name for hold tones and music, not words."""
     if text.strip() and not re.search(r"[a-z0-9]", text, re.I):
@@ -436,6 +447,8 @@ class CallSession:
         # Barge-in: playback pauses when the callee seems to speak, and resumes
         # if it turns out to be noise (nothing transcribed).
         self._paused_at: float | None = None
+        self._judging: set[asyncio.Task] = set()  # sounds that paused us, being transcribed
+        self._unbroken = 0  # utterances in a row cut at the VAD's limit (see runs_on)
         self._interruptible = True
         self._speaking_line = ""  # what we're saying now (for the echo check)
         self._overlapped_line: str | None = None
@@ -490,6 +503,7 @@ class CallSession:
             except Exception as exc:
                 log.info("call %s: couldn't send the hangup: %r", self.call.id, exc)
             finally:
+                tasks.extend(self._judging)
                 for task in tasks:
                     task.cancel()
                 self.writer.close()
@@ -725,7 +739,10 @@ class CallSession:
                 # Never start a reply while they're mid-sentence. The wait above can
                 # run out just as they start again ("...in the breach of" ... "something,
                 # so I need to notify him"), and then we'd talk over the rest.
-                while self.segmenter.in_speech:
+                # Hold music with no gap in it never stops being "mid-sentence": it
+                # mustn't keep us here, or nothing notes that we're in a queue and the
+                # wait is charged as conversation.
+                while self.segmenter.in_speech and not runs_on(heard, self._unbroken):
                     more = await self._next_utterance(timeout=MID_SENTENCE_MAX_SECONDS)
                     if more is None:
                         break
@@ -734,6 +751,9 @@ class CallSession:
                         return
                     heard.append(await self._heard(more))
                 if not any(heard):
+                    if self._unbroken >= UNBROKEN_CUTS:
+                        # That long without a pause or a word: music.
+                        self._on_hold = True
                     if self._superseded_event:
                         # It was only noise that cut our reply short: reply after all.
                         pending_event, self._superseded_event = self._superseded_event, None
@@ -932,8 +952,14 @@ class CallSession:
                 log.info("call %s: pressed %d key(s) (DTMF via AMI)", self.call.id, len(digits))
                 log.debug("call %s: pressed %r", self.call.id, digits)
                 return
-            except Exception:
-                log.exception("call %s: AMI DTMF failed, falling back to tones", self.call.id)
+            except Exception as exc:
+                # Keys that already went out must not be pressed again as tones.
+                sent = min(getattr(exc, "sent", 0), len(digits))
+                log.exception("call %s: AMI DTMF failed after %d of %d key(s), the rest as tones",
+                              self.call.id, sent, len(digits))
+                digits = digits[sent:]
+                if not digits:
+                    return
         self._play(dtmf.tones(digits, self.rate), interruptible=False)
 
     async def _turn_with_filler(self, event: str, they_spoke: bool) -> Turn | None:
@@ -1042,14 +1068,19 @@ class CallSession:
         pending = asyncio.create_task(
             self.dialog.next_turn(call.brief, list(call.transcript), dict(call.answers), INTRO_EVENT, list(call.notes))
         )
-        await self._wait_drained(timeout=30)
-        item = await self._next_utterance(INTRO_PAUSE_SECONDS)
-        # They started talking as the pause ran out ("Yes?"): let them finish
-        # instead of asking over them.
-        waited = 0.0
-        while item is None and self.segmenter.in_speech and waited < MID_SENTENCE_MAX_SECONDS:
-            item = await self._next_utterance(0.25)
-            waited += 0.25
+        while True:
+            await self._wait_drained(timeout=30)
+            item = await self._next_utterance(INTRO_PAUSE_SECONDS)
+            # They started talking as the pause ran out ("Yes?"): let them finish
+            # instead of asking over them.
+            waited = 0.0
+            while item is None and self.segmenter.in_speech and waited < MID_SENTENCE_MAX_SECONDS:
+                item = await self._next_utterance(0.25)
+                waited += 0.25
+            # A cough over the introduction paused it and it resumed: that's not
+            # them speaking. Let the rest play, then wait for them again.
+            if item is None or item is HANGUP or len(item) < 4 or await item[3]:
+                break
         if item is not None:
             pending.cancel()
             self.utterances.put_nowait(item)  # they spoke (or hung up): the main loop handles it
@@ -1158,11 +1189,26 @@ class CallSession:
         brief = self.call.brief
         return "completed" if all(q in self.call.answers for q in brief.questions) else "hung_up"
 
-    async def _heard(self, item: tuple[bytes, str | None]) -> str:
+    async def _heard(self, item: tuple) -> str:
         pcm, overlapped_line, *rest = item
-        text = ""
+        # Utterances in a row that the VAD ended at its longest (20 s), not at a pause.
+        self._unbroken = self._unbroken + 1 if len(pcm) >= self.segmenter.max_bytes else 0
         # When they started speaking, from the VAD; else roughly, from its length.
         began = rest[0] if rest else time.time() - len(pcm) / (2 * self.rate)
+        # A sound that paused our line is already being transcribed (see _feed_vad).
+        judging = rest[1] if len(rest) > 1 else None
+        text = await (judging or self._listen(pcm, overlapped_line))
+        if text:
+            # Said before our latest line began: it can't answer that line.
+            self._before.append(self.call.add_transcript("callee", text, at=began))
+            # Lets the dialog know it may not answer the question we were asking.
+            self._heard_over_us = bool(overlapped_line)
+        return text
+
+    async def _listen(self, pcm: bytes, overlapped_line: str | None) -> str:
+        """What they said: "" for noise, our own echo, or a reaction while we
+        spoke. Settles a paused line: dropped for words, resumed for anything else."""
+        text = ""
         if len(pcm) >= self.frame_bytes * MIN_UTTERANCE_MS // ass.FRAME_MS:
             t0 = time.monotonic()
             text = await self._stt(pcm)
@@ -1186,11 +1232,6 @@ class CallSession:
             else:
                 log.info("call %s: noise, resuming speech", self.call.id)
                 self._paused_at = None
-        if text:
-            # Said before our latest line began: it can't answer that line.
-            self._before.append(self.call.add_transcript("callee", text, at=began))
-            # Lets the dialog know it may not answer the question we were asking.
-            self._heard_over_us = bool(overlapped_line)
         return text
 
     @property
@@ -1315,8 +1356,21 @@ class CallSession:
                 # Speech is confirmed after start_frames of voice: it began that long ago.
                 self._speech_began = time.time() - self.segmenter.start_frames * ass.FRAME_MS / 1000
                 self._on_speech_start()
+            elif self._paused_at is not None:
+                # It paused our line. Whoever reads utterances may be busy (waiting for
+                # the introduction to play out, or for the rest of a streamed reply), so
+                # judge it now: noise must not leave the line paused until it's dropped.
+                judging = asyncio.ensure_future(self._listen(utterance, self._overlapped_line))
+                self._judging.add(judging)
+                judging.add_done_callback(self._judged)
+                self.utterances.put_nowait((utterance, self._overlapped_line, self._speech_began, judging))
             else:
                 self.utterances.put_nowait((utterance, self._overlapped_line, self._speech_began))
+
+    def _judged(self, judging: asyncio.Task) -> None:
+        self._judging.discard(judging)
+        if not judging.cancelled():
+            judging.exception()  # whoever reads the utterance gets it; don't warn if nobody does
 
     async def _gap_filler(self) -> None:
         """Asterisk sends no frames at all while the far side is silent on some
@@ -1368,8 +1422,13 @@ class CallSession:
         turns. Asterisk drops an AudioSocket that goes quiet for 2 seconds."""
         next_at = time.monotonic()
         while True:
-            if self._paused_at is not None and time.monotonic() - self._paused_at > BARGE_IN_CONFIRM_SECONDS:
+            paused_for = time.monotonic() - self._paused_at if self._paused_at is not None else 0.0
+            if paused_for > BARGE_IN_CONFIRM_SECONDS and self.segmenter.in_speech:
                 self._interrupt()  # they've kept talking: it's not noise
+            elif paused_for > BARGE_IN_GIVE_UP_SECONDS:
+                # The sound ended and nothing has said what it was.
+                log.info("call %s: no verdict on what paused us, resuming speech", self.call.id)
+                self._paused_at = None
             if self._paused_at is not None:
                 frame = self.silence
             elif self._frames:
