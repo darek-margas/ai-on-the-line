@@ -32,7 +32,7 @@ def test_hold_music_captions_are_not_a_person():
 
 class Call:
     def __init__(self, brief):
-        self.id, self.brief, self.transcript = "x", brief, []
+        self.id, self.brief, self.transcript, self.owner = "x", brief, [], "Alex"
 
     def add_transcript(self, who, text):
         self.transcript.append((who, text))

@@ -123,6 +123,14 @@ PERSON_CUE = re.compile(
     r"you(?:'re| are) (?:talking|through) (?:to|with)",
     re.I,
 )
+MENU_KEYS = re.compile(r"\bpress(ed)?\b|\bdial\b|\boption\b", re.I)
+# Our own question that only asks for the go-ahead: "yeah" or "sure" answers it.
+MAY_I_ASK = re.compile(
+    r"\b(?:could|can|may|might) I (?:just )?(?:ask|check|run)\b|\bdo you have (?:a|one|two) (?:minute|moment|sec)"
+    r"|\b(?:is|would) (?:this|now) (?:be )?a good time\b|\bright (?:place|person|number) to ask\b"
+    r"|\b(?:is that|would that be) (?:ok|okay|all right|alright)\b",
+    re.I,
+)
 BARE_HELLO = re.compile(r"^\W*(hello|hi|hey)\W*$", re.I)
 HOW_ARE_YOU = re.compile(r"how are (you|ya)|how('s| is) it going|how('re| are) things|how you going", re.I)
 
@@ -829,7 +837,7 @@ class CallSession:
                     else:
                         self.utterances.put_nowait(more)
                     continue
-                if asked and all(is_listening(h) for h in said):
+                if asked and all(is_listening(h) for h in said) and not self._asked_to_go_ahead():
                     # "Okay, go ahead" right after our question: they're listening.
                     log.info("call %s: acknowledgement after our question, waiting for the answer", call.id)
                     continue
@@ -1156,8 +1164,12 @@ class CallSession:
         """We've said our opening line. A hold after that is them checking
         something, and whoever comes back gets a real reply, not the intro again."""
         opening = self.call.brief.opening_line
+        # The model's own version counts too: it puts their name in ("Hi Sandra,
+        # I'm Alex's assistant..."), and then the line no longer ends with ours.
+        who_we_are = f"{self.call.owner}'s assistant".lower()
         # An interruption tags the line; we still said who we are.
-        return any(who == "agent" and text.removesuffix(" [interrupted]").endswith(opening)
+        return any(who == "agent" and (text.removesuffix(" [interrupted]").endswith(opening)
+                                       or who_we_are in text.lower())
                    for who, text in self.call.transcript)
 
     def _where_heard(self, said: list[str]) -> tuple[bool, bool, bool]:
@@ -1188,11 +1200,24 @@ class CallSession:
         """Our last line was a question still waiting for an answer."""
         return bool(self.call.transcript) and self.call.transcript[-1][0] == "agent" and self.call.transcript[-1][1].rstrip().endswith("?")
 
+    def _asked_to_go_ahead(self) -> bool:
+        """Our last line only asked whether we may ask ("Could I ask a few quick
+        questions?"): "Yeah." is the answer to that, not them waiting for more."""
+        ours = next((text for who, text in reversed(self.call.transcript) if who == "agent"), "")
+        return bool(MAY_I_ASK.search(ours))
+
     def _menu_playing(self) -> bool:
-        """True if the callee's latest words sound like a phone menu."""
+        """A phone menu is among what they've said since we last spoke or pressed
+        a key. Not just their latest words: the options are often followed by an
+        advert ("Want to save time? Book online") or come one utterance each, and
+        the menu is still waiting for a key. A person who has answered since ends it."""
         for who, text in reversed(self.call.transcript):
-            if who == "callee":
-                return bool(re.search(r"\bpress(ed)?\b|\bdial\b|\boption\b", text, re.I))
+            if who == "agent":
+                return False
+            if MENU_KEYS.search(text):
+                return True
+            if PERSON_CUE.search(text):
+                return False
         return False
 
     def _hangup_outcome(self) -> str:
@@ -1414,11 +1439,14 @@ class CallSession:
             self._paused_at = time.monotonic()
         pending = self._pending_turn
         only_filler = bool(self._frames) and self._filler
-        if pending is not None and not pending.done() and not self._streamed_out and (not self._frames or only_filler):
+        if (pending is not None and not pending.done() and not self._streamed_out and (not self._frames or only_filler)
+                and not self._menu_playing()):
             # Still working out our reply and nothing of it played yet (at most a
             # "let me think"): they're carrying on. Drop the filler and the reply,
             # or it would start up over them. That holds while the first sentence
             # is being rendered too: words that have arrived aren't words said.
+            # Not during a phone menu: a recording carries on whatever we do, and
+            # its options come seconds apart, so the key would never go out.
             if only_filler:
                 self._frames.clear()
                 self._paused_at = None
