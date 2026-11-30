@@ -117,10 +117,10 @@ RECORDING_HINT = re.compile(
     re.I,
 )
 PERSON_CUE = re.compile(
-    r"\bspeaking\b|^\W*hello\W*$|hello\?|how can i help|can i help|say (it|that) again|are you there|"
+    r"\bspeaking\b(?! (?:to|with)\b)|^\W*hello\W*$|hello\?|how can i help|can i help|say (it|that) again|are you there|"
     r"anyone there|who'?s (this|calling)|good (morning|afternoon)|direct your call|how may i help|"
     r"(can|may) we help|how (i|we) (can|may) help|my name(?:'s| is)|"
-    r"you(?:'re| are) (?:talking|through) (?:to|with)",
+    r"you(?:'re| are) (?:talking|speaking|through) (?:to|with)",
     re.I,
 )
 MENU_KEYS = re.compile(r"\bpress(ed)?\b|\bdial\b|\boption\b", re.I)
@@ -193,6 +193,17 @@ LISTENING = re.compile(
     r"^(?:(?:okay|ok|yeah|yep|sure|mm+|mhm|uh[- ]?huh|go ahead|go on|alright|all right|fire away|shoot)[\s,.!]*)+$",
     re.I,
 )
+
+
+def add_note(notes: list[str], note: str) -> None:
+    """Keep a note unless we already have it. Some models restate their earlier
+    notes with a sentence added each turn; the longer version replaces the ones
+    it repeats, so a fact isn't listed five times."""
+    note = note.strip()
+    if not note or any(note in kept for kept in notes):
+        return
+    notes[:] = [kept for kept in notes if kept.strip() not in note]
+    notes.append(note)
 
 
 def is_listening(text: str) -> bool:
@@ -345,7 +356,10 @@ def answered_after_menu(text: str) -> bool:
 
 # A person coming off a queue introduces themselves: "this is Sherry from the
 # sales team", "Ness speaking". A voice bot can too, but calls itself one.
-SELF_INTRO = re.compile(r"\b[Tt]his is [A-Z][a-z]+|\bspeaking\b|\bmy name(?:'s| is)\b")
+SELF_INTRO = re.compile(
+    r"\b[Tt]his is [A-Z][a-z]+|\bspeaking\b(?! (?:to|with)\b)|\bmy name(?:'s| is)\b"
+    r"|\b[Yy]ou(?:'re| are) speaking (?:to|with) [A-Z][a-z]+"
+)
 BOT_WORDS = re.compile(r"virtual|automated|digital assistant|\bbot\b|recording", re.I)
 
 
@@ -919,7 +933,9 @@ class CallSession:
                 continue
             if turn.end_call:
                 talked = any(who == "callee" for who, _ in call.transcript)
-                if talked and turn.outcome != "voicemail" and not says_goodbye(turn.say):
+                if talked and self._introduced() and turn.outcome != "voicemail" and not says_goodbye(turn.say):
+                    # Only to someone we've introduced ourselves to: a voice system that
+                    # said "Goodbye" has gone.
                     # Some models end the call on "No thanks, I'm just checking." A
                     # person on the other end would notice the missing goodbye.
                     log.info("call %s: ending without a goodbye; adding one", call.id)
@@ -977,7 +993,9 @@ class CallSession:
         task = self._pending_turn = asyncio.create_task(self._turn(event))
         # Not to recorded greetings, menus or hold messages: only once we're
         # actually talking with someone.
-        talking = any(who == "agent" and not text.startswith("[pressed") for who, text in self.call.transcript)
+        # Having said something isn't enough: "I don't have one" to a voice system's
+        # question isn't a conversation, and it hears "Let me see." as the next answer.
+        talking = self._introduced()
         filled = False
         if they_spoke and talking and not self._filled_last_turn:
             done, _ = await asyncio.wait({task}, timeout=FILLER_AFTER_SECONDS)
@@ -1041,8 +1059,7 @@ class CallSession:
         if call.error and call.error.startswith("dialog LLM"):
             call.error = None  # the retry worked
         call.answers.update(turn.answers)
-        if turn.notes and turn.notes not in call.notes:
-            call.notes.append(turn.notes)
+        add_note(call.notes, turn.notes)
         call.changed()
         return turn
 
@@ -1115,8 +1132,7 @@ class CallSession:
                 return True
         else:
             call.answers.update(turn.answers)
-            if turn.notes and turn.notes not in call.notes:
-                call.notes.append(turn.notes)
+            add_note(call.notes, turn.notes)
             call.changed()
         if turn.say and not turn.spoken:
             await self._say(turn.say)

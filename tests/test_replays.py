@@ -43,7 +43,10 @@ class Model(FakeDialog):
         last = next((text for who, text in reversed(transcript) if who == "callee"), "")
         self.saw.append(last)
         await asyncio.sleep(self.seconds)
-        say, dtmf = self.choose(transcript)
+        chosen = self.choose(transcript)
+        if isinstance(chosen, Turn):
+            return chosen
+        say, dtmf = chosen
         return Turn(say=say, dtmf=dtmf, answers={}, notes="", end_call=False, outcome="in_progress")
 
 
@@ -196,3 +199,77 @@ def test_what_counts_as_a_menu_still_waiting_for_a_key(tmp_path):
     assert session._menu_playing()  # a second menu
     said("callee", "Reservations, Sam speaking.")
     assert not session._menu_playing()  # never press keys at a person
+
+
+# Centrelink, 30 November: a voice system, a queue, then a person
+
+
+QUEUE_LINE = ("You can do this anytime through your Centrelink online account in myGov or by speaking to one of our "
+              "service officers.")
+
+
+def test_speaking_to_someone_is_not_someone_speaking():
+    """Fifteen minutes into the queue a recorded "...by speaking to one of our service
+    officers" was taken for a person picking up, and got our whole introduction."""
+    assert not session_mod.person_after_hold(QUEUE_LINE + " Thank you.")
+    assert not session_mod.PERSON_CUE.search(QUEUE_LINE)
+    assert session_mod.PERSON_CUE.search("Whitegoods, Sam speaking.")
+    assert session_mod.person_after_hold("Welcome to reservations. You're speaking with Joffrey. How can I help?")
+    assert session_mod.person_after_hold("Hi, this is Jesse at Services Australia. How can I help you?")
+
+
+async def thinks_slowly(tmp_path, monkeypatch, said_so_far: str) -> Replay:
+    monkeypatch.setattr(session_mod, "FILLER_AFTER_SECONDS", 0.05)
+    replay = Replay(tmp_path, lambda transcript: ("Child Care Subsidy, general question.", ""), model_seconds=0.4)
+    replay.session.call.add_transcript("agent", said_so_far)
+    replay.session.call.add_transcript("callee", "So, tell me in a few words what's the reason for your call.")
+    await replay.session._turn_with_filler("They asked why you're calling.", they_spoke=True)
+    return replay
+
+
+async def test_no_filler_to_a_voice_system(tmp_path, monkeypatch):
+    """"Let me see." went out to Centrelink's voice system five times. To a speech
+    recogniser that is the answer to its question."""
+    replay = await thinks_slowly(tmp_path, monkeypatch, "I don't have a number. It's a general question.")
+    assert not replay.session._last_filler
+
+
+async def test_filler_is_still_said_to_a_person(tmp_path, monkeypatch):
+    replay = await thinks_slowly(tmp_path, monkeypatch, "Hi, I'm Alex's assistant, calling about powered sites.")
+    assert replay.session._last_filler in session_mod.FILLERS
+
+
+def answers_the_bot(transcript):
+    callee = [text for who, text in transcript if who == "callee"]
+    if "Goodbye" in callee[-1]:
+        return Turn(say="", dtmf="", answers={}, notes="", end_call=True, outcome="cannot_help")
+    if "reference" in callee[-1]:
+        return "I don't have one, it's a general question.", ""
+    return "", ""
+
+
+async def test_no_goodbye_after_a_recording_has_said_its_own(tmp_path):
+    """The families line said "All our service officers are busy... Goodbye" and hung
+    up. The agent then took a turn to say "Thanks, bye!" into a closed line."""
+    replay = Replay(tmp_path, answers_the_bot, model_seconds=0.05)
+    await replay.run([
+        (0.1, "Welcome to Services Australia. You have called the Centrelink families and parents line. Please "
+              "tell me your customer reference or access number if you have one.", 12.0),
+        (0.5, "All our service officers are currently busy at this time.", 4.0),
+        (0.2, "Thank you for calling.", 1.5),
+        (0.2, "Goodbye.", 1.0),
+    ], then=3.5)
+    assert replay.spoken() == ["I don't have one, it's a general question."]
+    assert replay.session.call.outcome == "cannot_help"
+
+
+def test_a_note_the_model_keeps_rewriting_is_kept_once():
+    """The screener's notes for one callback, as the model wrote them turn by turn."""
+    first = "Motel says Darek made a room inquiry; Darek's confirmation not given by assistant."
+    dates = "Caller asked for the booking dates; assistant has no booking details and did not confirm any dates."
+    notes: list[str] = []
+    for note in (first, dates, f"{first} {dates}", first, "", f"{first} {dates} Call the landline any time."):
+        session_mod.add_note(notes, note)
+    assert notes == [f"{first} {dates} Call the landline any time."]
+    session_mod.add_note(notes, "Asked for an email address.")
+    assert len(notes) == 2
