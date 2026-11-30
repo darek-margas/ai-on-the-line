@@ -215,3 +215,18 @@ async def test_owner_hang_up_works_after_an_outcome_is_set(tmp_path):
     call, received = await _inbound_with(tmp_path, dialog, act=hang_up_after_outcome)
     assert call.outcome == "completed" and call.cancel_requested
     assert ass.KIND_HANGUP in received
+
+
+def test_screener_treats_banks_and_agencies_as_unverified():
+    """They almost never ring. The screener has them explain the call, asks for a
+    number to ring back and where that number is published, and never says why."""
+    brief = screener_brief("Alex", "0491570156")
+    context = " ".join(brief.context.split())
+    for name in ("banks", "insurers", "Medicare", "Centrelink", "the tax office", "police", "the NBN", "parcel carriers"):
+        assert name in context, name
+    assert "which number Alex should ring back on" in context
+    assert "where that number is published" in context
+    assert "never tell them such places don't call" in context
+    assert "number_source" in brief.questions and "published" in brief.questions["number_source"]
+    assert "the number to ring" in brief.questions["callback"]
+    assert "{owner}" not in brief.context and "{owner}" not in " ".join(brief.questions.values())
