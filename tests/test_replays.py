@@ -273,3 +273,65 @@ def test_a_note_the_model_keeps_rewriting_is_kept_once():
     assert notes == [f"{first} {dates} Call the landline any time."]
     session_mod.add_note(notes, "Asked for an email address.")
     assert len(notes) == 2
+
+
+FAMILIES_QUEUE = [
+    (0.1, "We are experiencing high demand for our service officers. Your expected wait time is 10 minutes. "
+          "Please hold.", 8.0),
+    (0.2, "Music", 1.0),
+    (0.2, "We do not tolerate misuse of Services Australia systems and services to deliberately cause harm or "
+          "have power and control over other people.", 9.0),
+    (0.2, "Thank you.", 1.0),
+]
+
+
+def silent(transcript) -> tuple[str, str]:
+    return "", ""
+
+
+async def test_a_short_announcement_after_queue_music_is_not_a_pickup(tmp_path):
+    """1 December, the families line: five minutes into the queue, after music that
+    Whisper captioned "Thank you.", an announcement began "Scammers are pretending
+    to be from myGov." A short line straight after hold music was taken for a person
+    picking up, and the opening line went to the recording."""
+    replay = Replay(tmp_path, silent)
+    await replay.run(FAMILIES_QUEUE + [(0.2, "Scammers are pretending to be from myGov.", 3.0)])
+    assert replay.spoken() == []
+    assert replay.model.saw[-1] == "Scammers are pretending to be from myGov."  # the model was asked
+
+
+async def test_a_person_with_a_clear_cue_is_still_answered_at_once_in_that_queue(tmp_path):
+    replay = Replay(tmp_path, silent)
+    await replay.run(FAMILIES_QUEUE + [(0.2, "Hello, can you hear me?", 2.0)])
+    assert replay.spoken() == [OPENING]
+
+
+async def test_a_short_line_after_tones_in_a_silent_queue_is_still_a_pickup(tmp_path):
+    replay = Replay(tmp_path, silent)
+    await replay.run([(0.1, "Okay, transferring you now, please hold.", 3.0), (0.2, "Beep.", 0.5),
+                      (0.2, "Beep.  Beep.", 1.0), (0.2, "Hi, we're with Riverside.", 2.0)])
+    assert replay.spoken() == [OPENING]
+
+
+def test_asking_for_the_customer_is_handled_like_refusing_an_ai():
+    """The officer said "Can I speak with the customer?" and the agent answered that
+    there was no customer, then asked the same question twice more. The brief now
+    treats it as a refusal: say who we are, ask whether it's policy, ask how to go
+    about it."""
+    from phone_agent.dialog import SYSTEM_PROMPT
+    rule = next(line for line in SYSTEM_PROMPT.split("\n- ") if line.startswith("If they won't talk to you"))
+    assert "can I speak with the customer?" in rule
+    assert "Never say there is no customer" in rule
+    assert "official policy" in rule and "where it's published" in rule
+    assert "general information, not about anyone's account" in rule
+    assert 'outcome "declined"' in rule
+    assert "which number can {owner} ring to be answered by a person" in rule
+    assert "instead of the machine" in rule
+
+
+async def test_the_model_is_told_how_long_a_long_call_has_run(tmp_path):
+    """After a queue it may have to say how long it has been dealing with their machine."""
+    replay = Replay(tmp_path, silent)
+    assert replay.session._call_length() == ""
+    replay.session.call.started = time.time() - 14 * 60 - 5
+    assert replay.session._call_length() == " The call has been running for 14 minutes."

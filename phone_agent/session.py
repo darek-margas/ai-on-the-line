@@ -117,12 +117,13 @@ RECORDING_HINT = re.compile(
     re.I,
 )
 PERSON_CUE = re.compile(
-    r"\bspeaking\b(?! (?:to|with)\b)|^\W*hello\W*$|hello\?|how can i help|can i help|say (it|that) again|are you there|"
+    r"\bspeaking\b(?! (?:to|with)\b)|^\W*hello\W*$|hello\?|how can i help|can i help|say (it|that) again|are you there|can you hear me|"
     r"anyone there|who'?s (this|calling)|good (morning|afternoon)|direct your call|how may i help|"
     r"(can|may) we help|how (i|we) (can|may) help|my name(?:'s| is)|"
     r"you(?:'re| are) (?:talking|speaking|through) (?:to|with)",
     re.I,
 )
+LONG_CALL_MINUTES = 3  # from here on the model is told the call's length
 MENU_KEYS = re.compile(r"\bpress(ed)?\b|\bdial\b|\boption\b", re.I)
 # Our own question that only asks for the go-ahead: "yeah" or "sure" answers it.
 MAY_I_ASK = re.compile(
@@ -480,6 +481,7 @@ class CallSession:
         self._before: list[bool] = []  # per line heard this turn: said before our latest line began
         self._since_press: int | None = None  # callee lines heard since our key press; None: we've spoken since
         self._last_heard = ""  # their latest line, if we haven't spoken since
+        self._queue_lines = 0  # lines the queue has spoken to us before anyone heard our opening
         self._filler = False  # what's playing is only a "let me think"
         self._last_filler = ""
         self._filled_last_turn = False
@@ -800,6 +802,8 @@ class CallSession:
                     # decides: it may be the person back. A person coming on says who they
                     # are or asks how they can help, and that doesn't match.
                     log.info("call %s: recording, promotion or music while on hold, ignored", call.id)
+                    if not all(hold_noise(h) for h in said):
+                        self._queue_lines += 1
                     self._heard_since_we_spoke.extend(said)
                     continue
                 if is_repeat(joined, self._heard_since_we_spoke):
@@ -807,6 +811,7 @@ class CallSession:
                     # No reply, and no model turn spent deciding to stay silent.
                     log.info("call %s: hold message repeated, staying on hold", call.id)
                     self._on_hold = True
+                    self._queue_lines += 1
                     continue
                 self._heard_since_we_spoke.extend(said)
                 after_hold = self._on_hold and not self._introduced()
@@ -814,9 +819,14 @@ class CallSession:
                 # speaking") or a short line straight out of hold tones skips the model.
                 # Anything else, even a short line after another recorded one ("Staff
                 # safety is our priority."), is the model's call: if it stays silent on
-                # a person, they say hello again.
+                # a person, they say hello again. The same goes for a short line after
+                # music in a queue that plays announcements: each one starts after music,
+                # and "Scammers are pretending to be from myGov." is seven words.
+                quiet_queue = self._queue_lines == 0
+                if after_hold:
+                    self._queue_lines += 1
                 if ((first_since_press
-                     or (after_hold and (after_tones or PERSON_CUE.search(joined))))
+                     or (after_hold and ((after_tones and quiet_queue) or PERSON_CUE.search(joined))))
                         and answered_after_menu(joined)) or (
                         after_hold and person_after_hold(joined)):
                     # "Harvey Norman Moore Park" right after our key press, even garbled
@@ -1063,12 +1073,18 @@ class CallSession:
         call.changed()
         return turn
 
+    def _call_length(self) -> str:
+        """How long the call has run, for the model, once that is worth knowing:
+        after a long queue it may need to say how long it waited."""
+        minutes = int((time.time() - self.call.started) // 60) if self.call.started else 0
+        return f" The call has been running for {minutes} minutes." if minutes >= LONG_CALL_MINUTES else ""
+
     async def _turn_within(self, event: str, limit: float) -> Turn:
         """One model turn, or TimeoutError if no words came within limit seconds.
         A reply that has started streaming gets STREAMING_TURN_SECONDS to finish."""
         call = self.call
         task = asyncio.ensure_future(self.dialog.next_turn(
-            call.brief, call.transcript, call.answers, event, call.notes,
+            call.brief, call.transcript, call.answers, event + self._call_length(), call.notes,
             on_sentence=self._say_streamed,
         ))
         try:
