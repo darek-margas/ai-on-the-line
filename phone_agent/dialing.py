@@ -41,6 +41,11 @@ class DialRules:
     allow_pattern: str = ""  # extra numbers to allow (regex on the digits)
     block_pattern: str = ""  # numbers to refuse even if otherwise allowed
     dial_format: str = "national"  # or "e164"
+    # Number types that don't get our caller ID unless the call says otherwise,
+    # and a prefix that withholds it for one call (1831 in Australia), for PBXs
+    # without a context that does it (DIAL_HIDE_NUMBER_ENDPOINT).
+    hide_number_for: set[str] = field(default_factory=lambda: {"shared_cost"})
+    hide_number_prefix: str = ""
 
     def describe(self) -> str:
         parts = [f"{', '.join(sorted(self.allow))} numbers in {self.country}"]
@@ -95,6 +100,30 @@ def normalize_number(phone: str, rules: DialRules | None = None) -> str:
     """The number to dial, in the form the PBX expects, or ValueError if the
     rules don't allow it."""
     return _checked(phone, rules or DialRules())[0]
+
+
+def hides_number(phone: str, rules: DialRules | None = None) -> bool:
+    """Whether this number is of a type we don't show our caller ID to, when the
+    call doesn't say. Call centres log the number that rang."""
+    rules = rules or DialRules()
+    number, full = _checked(phone, rules)
+    if is_extension(number, rules):
+        return False
+    try:
+        kind = phonenumbers.number_type(phonenumbers.parse(full, rules.country.upper()))
+    except phonenumbers.NumberParseException:
+        return False  # allowed by DIAL_ALLOW_PATTERN only: type unknown
+    return any(kind in TYPES.get(name, set()) for name in rules.hide_number_for)
+
+
+def dial_string(phone: str, rules: DialRules | None = None, hide: bool = False) -> str:
+    """What the PBX is asked to dial: normalize_number(), behind the prefix that
+    withholds our caller ID when hide is set and there is such a prefix."""
+    rules = rules or DialRules()
+    number = _checked(phone, rules)[0]
+    if hide and rules.hide_number_prefix and not is_extension(number, rules):
+        return rules.hide_number_prefix + number
+    return number
 
 
 def number_identity(phone: str, rules: DialRules | None = None) -> str:

@@ -44,3 +44,42 @@ Calling hours (`CALL_HOURS`) apply to outside numbers only; extensions can be ca
 ---
 
 Part of [AI on the Line](https://github.com/darek-margas/ai-on-the-line) by Darek Margas. This page is licensed under [CC BY-SA 4.0](LICENSE.md).
+
+## Hiding your number
+
+A call centre's phone system logs the number that rang. `place_call` takes `hide_number`: true withholds your caller ID on that call, false shows it. When a call doesn't say, numbers of the types in `DIAL_HIDE_NUMBER_FOR` are hidden and everything else is shown. The default is `shared_cost`, which in Australia is 13 and 1300 numbers; add `toll_free` for 1800. A motel or a tradesperson still sees who rang and can call back, which a hidden number rules out.
+
+The approval page says when a call goes out hidden.
+
+Nothing is hidden until the server knows how to ask the PBX for it. There are two ways.
+
+### A context on the PBX (SIP privacy)
+
+```
+DIAL_HIDE_NUMBER_ENDPOINT=Local/{number}@phone-agent-hidden/n
+```
+
+Hidden calls go to this endpoint instead of `DIAL_ENDPOINT`. The context marks the caller ID as private and then dials as usual. On FreePBX, in `extensions_custom.conf`:
+
+```
+[phone-agent-hidden]
+exten => _X.,1,Set(__CALLINGNAMEPRES_SV=prohib_not_screened)
+same => n,Set(__CALLINGNUMPRES_SV=prohib_not_screened)
+same => n,Goto(from-internal,${EXTEN},1)
+```
+
+FreePBX restores those two variables at the start of its outbound caller ID step. Its `TIOHIDE` variable looks like the obvious switch, but the same step sets it back to "no" one line before testing it.
+
+The trunk has to pass the request on. For a PJSIP trunk that means `trust_id_outbound=yes` together with `send_pai` (or `send_rpid`). Asterisk then sends `Privacy: id` with your number in `P-Asserted-Identity`, and the provider withholds it from the person you call. With `trust_id_outbound=no` it sends neither header, and the fixed `from_user` most trunks have keeps showing the number.
+
+Whether a provider honours `Privacy: id` has to be tried: call a mobile and look. Internode in Australia does.
+
+### A dial prefix
+
+```
+DIAL_HIDE_NUMBER_PREFIX=1831
+```
+
+Used when no hidden endpoint is set. The prefix is dialled in front of the number: 1831 in Australia (1832 presents the number), `*67` in North America, 141 in the UK. The outbound route needs a pattern that matches the prefix followed by the number and sends both to the trunk; without one the call fails at once. On FreePBX `*31` is already a feature code, so use the digit form.
+
+The prefix is not part of the number: the dialling rules, the block list and remembered approvals all see the number without it.

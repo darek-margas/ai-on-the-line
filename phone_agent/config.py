@@ -106,6 +106,9 @@ class Config:
     recording_notice: bool = False
     # Which numbers may be dialled (DIAL_* settings; see docs/dialling.md).
     dial_rules: DialRules = field(default_factory=DialRules)
+    # Where calls that hide our caller ID are sent instead of dial_endpoint: a
+    # PBX context that marks the call private and then dials as usual.
+    dial_hidden_endpoint: str = ""
     # Who approves outgoing calls (see SECURITY.md). "off": they dial at once.
     # "new_numbers": extensions, APPROVED_NUMBERS and numbers approved before dial
     # at once; anything else waits for the owner on the call page. "all": every
@@ -177,6 +180,7 @@ class Config:
             screener_recording_notice=_env("SCREENER_RECORDING_NOTICE", "true").lower() == "true",
             recording_notice=_env("RECORDING_NOTICE", "false").lower() == "true",
             dial_rules=_dial_rules(),
+            dial_hidden_endpoint=_hidden_endpoint(),
             inbound_dialog_llm=_env("INBOUND_DIALOG_LLM", "").strip(),
             max_hold_seconds=int(_env("MAX_HOLD_SECONDS", "1800")),
             smtp_host=_env("SMTP_HOST", "").strip(),
@@ -224,6 +228,13 @@ def _approval() -> dict:
     }
 
 
+def _hidden_endpoint() -> str:
+    endpoint = _env("DIAL_HIDE_NUMBER_ENDPOINT", "").strip()
+    if endpoint and "{number}" not in endpoint:
+        raise RuntimeError("DIAL_HIDE_NUMBER_ENDPOINT needs {number} in it, like DIAL_ENDPOINT")
+    return endpoint
+
+
 def _dial_rules() -> DialRules:
     defaults = DialRules()
     allow = {t.strip().lower() for t in _env("DIAL_ALLOW", ",".join(sorted(defaults.allow))).split(",") if t.strip()}
@@ -239,7 +250,15 @@ def _dial_rules() -> DialRules:
         allow_pattern=_env("DIAL_ALLOW_PATTERN", "").strip(),
         block_pattern=_env("DIAL_BLOCK_PATTERN", "").strip(),
         dial_format=_env("DIAL_FORMAT", defaults.dial_format).strip().lower(),
+        hide_number_prefix=_env("DIAL_HIDE_NUMBER_PREFIX", "").strip(),
+        hide_number_for={t.strip().lower() for t in _env(
+            "DIAL_HIDE_NUMBER_FOR", ",".join(sorted(defaults.hide_number_for))).split(",") if t.strip()},
     )
+    if rules.hide_number_for - TYPES.keys():
+        raise RuntimeError(f"DIAL_HIDE_NUMBER_FOR: unknown number types {sorted(rules.hide_number_for - TYPES.keys())}; "
+                           f"known: {', '.join(TYPES)}")
+    if not re.fullmatch(r"[0-9*#]*", rules.hide_number_prefix):
+        raise RuntimeError("DIAL_HIDE_NUMBER_PREFIX must be digits, * or #, e.g. 1831")
     if rules.dial_format not in ("national", "e164"):
         raise RuntimeError("DIAL_FORMAT must be national or e164")
     for name, pattern in (("DIAL_EXTENSIONS", rules.extensions), ("DIAL_ALLOW_PATTERN", rules.allow_pattern),

@@ -17,7 +17,7 @@ from .ari import Ari
 from .config import Config
 from .db import Database
 from .dialog import Brief, Dialog
-from .dialing import is_extension, normalize_number, number_identity
+from .dialing import dial_string, hides_number, is_extension, normalize_number, number_identity
 from .inbound import PROFILES
 from .notify import email_call, wants_email
 from .session import (BEAR_WITH_ME, FILLERS, RECORDING_NOTICE, CallSession, opening_lines, split_sentences,
@@ -155,13 +155,29 @@ class CallManager:
         self._slots = asyncio.Semaphore(cfg.max_concurrent_calls)
         self._tasks: set[asyncio.Task] = set()
 
+    @property
+    def can_hide_number(self) -> bool:
+        return bool(self.cfg.dial_hidden_endpoint or self.cfg.dial_rules.hide_number_prefix)
+
+    def hides_number(self, phone: str, asked: bool | None = None) -> bool:
+        """Whether a call to this number goes out without our caller ID: as the
+        call asked, else by the number's type (DIAL_HIDE_NUMBER_FOR). Never when
+        the server has no way to hide it."""
+        if not self.can_hide_number:
+            return False
+        return hides_number(phone, self.cfg.dial_rules) if asked is None else asked
+
     def start_call(self, phone: str, brief: Brief, run_at: float | None = None, zone: str | None = None,
                    ignore_hours: bool = False, approved_by: str | None = None,
-                   max_seconds: int | None = None) -> CallState:
+                   max_seconds: int | None = None, hide_number: bool | None = None) -> CallState:
         """Queue an outgoing call. It may first wait for the owner's approval
         (CALL_APPROVAL) and for run_at. approved_by: who already approved it.
-        max_seconds: this call's time limit, if not MAX_CALL_SECONDS."""
+        max_seconds: this call's time limit, if not MAX_CALL_SECONDS.
+        hide_number: withhold our caller ID or show it; None: by the number's type."""
         normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
+        if hide_number and not self.can_hide_number:
+            raise ValueError("can't hide the number: this server has no DIAL_HIDE_NUMBER_ENDPOINT or "
+                             "DIAL_HIDE_NUMBER_PREFIX set")
         why = approved_by or self.auto_approval(phone)
         call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db)
         call.schedule = {
@@ -171,6 +187,7 @@ class CallManager:
             "approval": "not_needed" if why else "needed",
             "approval_note": why or "",
             "max_seconds": max_seconds,
+            "hide_number": hide_number,
         }
         call.status = "awaiting_approval" if not why else "scheduled" if run_at and run_at > time.time() else "queued"
         self.calls[call.id] = call
@@ -519,10 +536,15 @@ class CallManager:
         # the PBX may be dialling anyway, and this is what hangs it up.
         call.channel_id = str(uuid.uuid4())
         call.changed()
-        number = normalize_number(call.phone, self.cfg.dial_rules)
+        hide = self.hides_number(call.phone, call.schedule.get("hide_number"))
+        # A context on the PBX that marks the call private, or else a dial prefix.
+        endpoint = self.cfg.dial_hidden_endpoint if hide and self.cfg.dial_hidden_endpoint else self.cfg.dial_endpoint
+        number = dial_string(call.phone, self.cfg.dial_rules, hide and endpoint == self.cfg.dial_endpoint)
+        if hide:
+            log.info("call %s: dialling with our caller ID withheld", call.id)
         try:
             await self.ari.originate(
-                self.cfg.dial_endpoint.format(number=number),
+                endpoint.format(number=number),
                 call.id,
                 self.cfg.caller_id,
                 self.cfg.audiosocket_advertise,

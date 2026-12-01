@@ -146,6 +146,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         run_at: str | None = None,
         max_minutes: int | None = None,
         recording_notice: bool | None = None,
+        hide_number: bool | None = None,
     ) -> dict:
         """Start a phone call. Returns a call_id immediately; poll get_call for the result.
 
@@ -163,11 +164,12 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             run_at: Place the call later: local time in the callee's timezone, "2026-11-20 09:30". Up to 30 days ahead.
             max_minutes: Time limit for this call, if it needs longer than the server's default (MAX_CALL_SECONDS); up to 120. Time on hold isn't counted, and the call may also wait this long in a queue (instead of MAX_HOLD_SECONDS).
             recording_notice: When their recorded announcement says the call is recorded, say ours is too (only to the recording, never to a person). Default: the server's RECORDING_NOTICE.
+            hide_number: Withhold the owner's caller ID on this call (true) or show it (false). Default: hidden for the number types in the server's DIAL_HIDE_NUMBER_FOR (call-centre numbers such as Australian 13/1300), shown otherwise. A callee can't ring back a hidden number, so leave it shown for small businesses. The owner sees it on the approval page.
         """
         return start_call(
             phone, callee, goal, opening_line, {q.name: q.description for q in questions},
             may_share, must_not, context, callee_timezone, ignore_calling_hours, run_at,
-            max_minutes=max_minutes, recording_notice=recording_notice,
+            max_minutes=max_minutes, recording_notice=recording_notice, hide_number=hide_number,
         )
 
     def start_call(
@@ -185,6 +187,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         approved_by: str | None = None,
         max_minutes: int | None = None,
         recording_notice: bool | None = None,
+        hide_number: bool | None = None,
     ) -> dict:
         """Shared by the MCP tool and the test-call form."""
         if not questions:
@@ -227,10 +230,12 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             }
         try:
             call = manager.start_call(phone, brief, due, zone.key, ignore_calling_hours, approved_by,
-                                      max_seconds=max_minutes * 60 if max_minutes else None)
+                                      max_seconds=max_minutes * 60 if max_minutes else None, hide_number=hide_number)
         except ValueError as exc:
             return {"error": str(exc)}
         result = {"call_id": call.id, "status": call.status, "page": f"{base_url}/calls/{call.id}"}
+        if manager.hides_number(phone, hide_number):
+            result["caller_id"] = "hidden"
         if call.status == "awaiting_approval":
             result["note"] = ("The owner has to approve this call on its page before it's dialled. You can't "
                               "approve it: tell the user and give them the link.")
@@ -447,6 +452,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 + (f"<p><b>Ignores calling hours.</b></p>" if schedule.get("ignore_hours") else
                    f"<p>Calling hours checked in {esc(schedule['zone'])}.</p>"
                    if schedule.get("zone") and schedule["zone"] != cfg.timezone else "")
+                + ("<p>Your caller ID is withheld on this call.</p>"
+                   if manager.hides_number(call["phone"], schedule.get("hide_number")) else "")
                 + f"<p><b>Opening line:</b> {esc(brief.get('opening_line') or '')}</p>"
                 f"<p><b>Questions</b></p><ul>{questions}</ul>"
                 + (f"<p><b>May tell them</b></p><ul>{shared}</ul>" if shared else "")
