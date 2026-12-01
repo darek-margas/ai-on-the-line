@@ -112,7 +112,7 @@ HOW_ARE_YOU_REPLY = "I'm good, thanks for asking!"
 RECORDING_NOTICE = "This call is being recorded on our side as well."
 HEARD_RECORDING_NOTICE = re.compile(r"\bcalls?\b[^.?!]{0,40}\brecorded\b|\brecording (this|your|the) call", re.I)
 RECORDING_HINT = re.compile(
-    r"\bpress\b|thank(s| you) for calling|welcome to|your call is|open until|opening hours|"
+    r"\bpress\b|thank(s| you) for (calling|your call)|welcome to|your call is|unable to take your call|open until|opening hours|"
     r"please (hold|wait|stay)|voicemail|leave a message|not available|after the (tone|beep)",
     re.I,
 )
@@ -1266,7 +1266,12 @@ class CallSession:
         # A sound that paused our line is already being transcribed (see _feed_vad).
         judging = rest[1] if len(rest) > 1 else None
         text = await (judging or self._listen(pcm, overlapped_line))
-        if text:
+        last = self.call.transcript[-1] if self.call.transcript else ("", "")
+        if text and self._on_hold and hold_noise(text) and last[0] == "callee" and hold_noise(last[1]):
+            # Whisper captions hold music as "Thank you." every few seconds: an hour
+            # in a queue is hundreds of them. The record keeps the first of a run.
+            self._before.append(False)
+        elif text:
             # Said before our latest line began: it can't answer that line.
             self._before.append(self.call.add_transcript("callee", text, at=began))
             # Lets the dialog know it may not answer the question we were asking.

@@ -335,3 +335,27 @@ async def test_the_model_is_told_how_long_a_long_call_has_run(tmp_path):
     assert replay.session._call_length() == ""
     replay.session.call.started = time.time() - 14 * 60 - 5
     assert replay.session._call_length() == " The call has been running for 14 minutes."
+
+
+async def test_hold_music_captions_are_recorded_once_per_run(tmp_path):
+    """An hour in the families queue left about 250 "Thank you." lines in the
+    transcript: Whisper's caption for the music. A run of them is kept as one."""
+    replay = Replay(tmp_path, silent)
+    music = [(0.05, text, 1.0) for text in ["Thank you.", "Thank you.", "you", "Thank you."]]
+    transcript = await replay.run(FAMILIES_QUEUE[:1] + music + [
+        (0.05, "The easiest way to manage your Centrelink information is online.", 4.0)] + music + [
+        (0.2, "Hello, can you hear me?", 2.0)])
+    assert [text for who, text in transcript if who == "callee"][1:] == [
+        "Thank you.", "The easiest way to manage your Centrelink information is online.", "Thank you.",
+        "Hello, can you hear me?"]
+    assert replay.spoken() == [OPENING]
+
+
+def test_thank_you_for_your_call_opens_a_recording():
+    """The families line, too busy to queue anyone: "Thank you for your call." and
+    then "...we are unable to take your call." The short first line was taken for
+    a person's greeting and the opening line went to the recording, twice."""
+    from phone_agent.session import person_greeting, recorded_greeting
+    assert not person_greeting("Thank you for your call.", 1.5)
+    assert recorded_greeting("Thank you for your call.")
+    assert not person_greeting("Sorry, we are unable to take your call.", 3.0)
