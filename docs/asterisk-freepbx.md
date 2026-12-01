@@ -24,6 +24,7 @@ What it changes:
 - Its own files, `/etc/asterisk/ai-on-the-line-*.conf`, each pulled in by one `#include` line: in the `*_custom.conf` files on FreePBX, in `extensions.conf`, `ari.conf` and `manager.conf` on plain Asterisk. It doesn't edit anything you wrote.
 - An ARI user and an AMI user, both called `ai-on-the-line`. The AMI user only accepts the agent's host.
 - The `[phone-agent]` context and `/usr/local/bin/agent-recording-finish`.
+- The `[phone-agent-hidden]` context, for calls that withhold your caller ID. It does nothing until the agent's `.env` has `DIAL_HIDE_NUMBER_ENDPOINT`, which the script prints with the other lines. `--check` warns about a PJSIP trunk that would drop the request.
 - On FreePBX: the HTTP and ARI settings (enabled, listening on all addresses), and a firewall trust entry for the agent's host.
 
 Options worth knowing:
@@ -127,6 +128,27 @@ Recordings end up in `/var/spool/asterisk/monitor/phone-agent/`, named after the
 FreePBX's call history (Reports → CDR) won't show them as they are: it only plays files in `monitor/YYYY/MM/DD/` whose name has the date as its fourth dash-separated part, the way its own recordings are named. The version of this context in [`asterisk/extensions_custom.conf`](../asterisk/extensions_custom.conf) handles that: it sets `CDR(recordingfile)` to a name like `agent-out-0491570156-20261115-120313-<call id>.wav`, and when the recording finishes it symlinks the file into that day's folder. The incoming-call context below does the same with `agent-in-`. I noticed this only after recording a set of test calls I wanted to keep and finding no play buttons for them.
 
 The same context also records each side of the call on its own (`<id>-rx.wav`, `<id>-tx.wav`). On a real line one side is often much quieter: on a test call Piper came out about 6 dB louder than the receptionist. When the call ends, [`asterisk/agent-recording-finish`](../asterisk/agent-recording-finish) compresses and normalises each side with sox, mixes them back into `<id>.wav` (the untouched mix stays as `<id>-raw.wav`), and creates the call-history link. Copy it to `/usr/local/bin/` and make it executable; it needs `sox`, which FreePBX already has.
+
+### Withholding the caller ID
+
+A second context lets the agent place a call without showing your number: `place_call` with `hide_number`, and by default calls to the number types in `DIAL_HIDE_NUMBER_FOR`. Those calls start here instead of in `from-internal`:
+
+```
+[phone-agent-hidden]
+exten => _[+0-9].,1,Set(__CALLINGNAMEPRES_SV=prohib_not_screened)
+ same => n,Set(__CALLINGNUMPRES_SV=prohib_not_screened)
+ same => n,Goto(from-internal,${EXTEN},1)
+```
+
+and in the agent's `.env`:
+
+```
+DIAL_HIDE_NUMBER_ENDPOINT=Local/{number}@phone-agent-hidden/n
+```
+
+The trunk has to pass the request to the provider. In FreePBX that is the trunk's PJSIP settings, Advanced tab: "Trust RPID/PAI" set to Yes, with "Send RPID/PAI" on one of the two headers. `asterisk -rx "pjsip show endpoint <trunk>"` should then show `trust_id_outbound : true`. Test it with a call to your own mobile before relying on it. [Which numbers it dials](dialling.md#hiding-your-number) has the reasons, what goes over the wire, and the dial-prefix alternative.
+
+On plain Asterisk add `Set(CALLERID(name-pres)=prohib_not_screened)` and the same for `num-pres` before the `Goto`; the script's version of the context has both.
 
 ## 5. A test receptionist
 

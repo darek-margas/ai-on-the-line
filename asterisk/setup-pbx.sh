@@ -19,8 +19,8 @@
 # What it changes, all in its own files so nothing of yours is edited:
 #   /etc/asterisk/ai-on-the-line-*.conf, each pulled in with one #include line
 #   (in the *_custom.conf files on FreePBX, the main .conf files otherwise);
-#   an ARI user and an AMI user called ai-on-the-line; the [phone-agent] dialplan
-#   context; /usr/local/bin/agent-recording-finish. On FreePBX also the HTTP/ARI
+#   an ARI user and an AMI user called ai-on-the-line; the [phone-agent] and
+#   [phone-agent-hidden] dialplan contexts; /usr/local/bin/agent-recording-finish. On FreePBX also the HTTP/ARI
 #   settings and a firewall trust entry for the agent's host.
 # At the end it prints the lines for the agent's .env and saves them in
 # /root/ai-on-the-line.env (readable by root only). Running it again keeps the
@@ -28,7 +28,7 @@
 # the token and the --fallback from the last run unless you give new ones.
 
 set -u
-VERSION=2
+VERSION=3
 # The three paths can be pointed elsewhere to try the script out (SETUP_ETC, ...).
 ETC=${SETUP_ETC:-/etc/asterisk}
 NAME=ai-on-the-line
@@ -225,6 +225,14 @@ check() {
         if ast "dialplan show $DIAL_CONTEXT" | grep -q "Context '$DIAL_CONTEXT'"; then ok "outgoing calls go through [$DIAL_CONTEXT]"
         else bad "context [$DIAL_CONTEXT] for outgoing calls doesn't exist"; fi
     fi
+    if ast "dialplan show phone-agent-hidden" | grep -q "PRES_SV"; then
+        ok "[phone-agent-hidden] loaded (calls with the caller ID withheld)"
+        # A trunk that doesn't trust the far end with a private identity drops the request.
+        local untrusted; untrusted=$(ast "pjsip show endpoints" | awk '/^ *Endpoint:/ {print $2}' | cut -d/ -f1 | while read -r e; do
+            [ -n "$e" ] && ast "pjsip show endpoint $e" | grep -qE "^ *outbound_auth *: *[^ ]" \
+                && ast "pjsip show endpoint $e" | grep -qE "^ *trust_id_outbound *: *false" && echo "$e"; done | paste -sd, -)
+        [ -n "$untrusted" ] && warn "trunk $untrusted has trust_id_outbound=no: a call that withholds the caller ID will still show it (see docs/dialling.md)"
+    else warn "[phone-agent-hidden] not loaded: calls can't withhold the caller ID"; fi
     if ast "dialplan show ai-on-the-line-screen" | grep -q "Context"; then ok "screener destination [ai-on-the-line-screen] loaded"; fi
     [ -x "$FINISH" ] && ok "$FINISH installed" || warn "$FINISH missing: recordings won't be levelled or listed in call history"
     command -v sox >/dev/null && ok "sox installed" || warn "sox missing: recordings won't be levelled (apt-get install sox)"
@@ -290,7 +298,7 @@ fi
 HAD_SCREENER=0
 grep -q '^\[phone-agent-inbound\]' "$F_EXT" 2>/dev/null && HAD_SCREENER=1
 
-for ctx in phone-agent phone-agent-inbound; do
+for ctx in phone-agent phone-agent-hidden phone-agent-inbound; do
     other=$(context_elsewhere "$ctx")
     if [ -n "$other" ] && [ "$DRY" = 1 ] && [ "${SHOW_PLAN:-}" = 1 ]; then
         echo "  [$ctx] is already defined in $other: a real run would stop here (SHOW_PLAN=1 shows the plan anyway)"
@@ -313,6 +321,7 @@ step "This run will$([ "$DRY" = 1 ] && echo ' (dry run: it only shows it)')"
 plan() { printf '  - %s\n' "$*"; }
 plan "use the agent at $AGENT_HOST, web port $AGENT_PORT, AudioSocket port $SOCKET_PORT (host from $HOST_FROM)"
 plan "send outgoing calls through [$DIAL_CONTEXT]"
+plan "add [phone-agent-hidden] for calls that withhold your caller ID (used only if the agent's .env has DIAL_HIDE_NUMBER_ENDPOINT)"
 if [ -n "$(saved ARI_PASSWORD)" ]; then plan "keep the ARI and AMI passwords from the last run, so the agent's .env stays valid"
 else plan "create the ARI and AMI users '$NAME' with new passwords, for the agent's .env"; fi
 if [ "$SCREENER" = 1 ]; then
@@ -397,6 +406,21 @@ exten => s,1,NoOp(AI on the Line call ${AGENT_UUID})
  same => n,MixMonitor(phone-agent/${AGENT_UUID}.wav,r(/var/spool/asterisk/monitor/phone-agent/${AGENT_UUID}-rx.wav)t(/var/spool/asterisk/monitor/phone-agent/${AGENT_UUID}-tx.wav),/usr/local/bin/agent-recording-finish ${AGENT_UUID} ${AGENT_RECDIR} ${AGENT_RECNAME})
  same => n,Dial(AudioSocket/${AGENT_SOCKET}/${AGENT_UUID}/c(slin16))
  same => n,Hangup()
+
+; [phone-agent-hidden]: calls the agent places with your caller ID withheld
+; (DIAL_HIDE_NUMBER_ENDPOINT in its .env) start here instead of in the usual
+; context. The caller ID is marked private, then the call is dialled as usual.
+; FreePBX restores the two *_SV variables in its outbound caller ID step; plain
+; Asterisk goes by CALLERID(...-pres). The trunk must pass it on: for PJSIP,
+; trust_id_outbound=yes with send_pai or send_rpid.
+[phone-agent-hidden]
+exten => _[+0-9].,1,Set(__CALLINGNAMEPRES_SV=prohib_not_screened)
+ same => n,Set(__CALLINGNUMPRES_SV=prohib_not_screened)
+ same => n,Set(CALLERID(name-pres)=prohib_not_screened)
+ same => n,Set(CALLERID(num-pres)=prohib_not_screened)
+EOF
+cat <<EOF
+ same => n,Goto($DIAL_CONTEXT,\${EXTEN},1)
 EOF
 if [ "$SCREENER" = 1 ]; then
 cat <<'EOF'
@@ -519,6 +543,7 @@ AMI_URL=http://$PBX_ADDR:8088/rawman
 AMI_USER=$NAME
 AMI_PASSWORD=$AMI_PASS
 DIAL_ENDPOINT=Local/{number}@$DIAL_CONTEXT/n
+DIAL_HIDE_NUMBER_ENDPOINT=Local/{number}@phone-agent-hidden/n
 AUDIOSOCKET_ADVERTISE=$AGENT_HOST:$SOCKET_PORT
 AUDIO_RATE=16000
 $([ "$NFS" = 1 ] && echo "RECORDINGS_DIR=/recordings")
