@@ -1118,7 +1118,7 @@ class CallSession:
             return None
         if call.error and call.error.startswith("dialog LLM"):
             call.error = None  # the retry worked
-        call.answers.update(turn.answers)
+        call.set_answers(turn.answers)
         add_note(call.notes, turn.notes)
         call.changed()
         return turn
@@ -1197,7 +1197,7 @@ class CallSession:
             if turn is None:
                 return True
         else:
-            call.answers.update(turn.answers)
+            call.set_answers(turn.answers)
             add_note(call.notes, turn.notes)
             call.changed()
         if turn.say and not turn.spoken:

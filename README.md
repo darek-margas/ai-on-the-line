@@ -77,7 +77,7 @@ flowchart TB
   claude["Claude (Code / Desktop)<br/>writes the brief, reads the report"]
   you["You, in a browser<br/>approve, read, listen"]
   subgraph container["ai-on-the-line container"]
-    mcp["MCP tools<br/>place_call, get_call, hang_up"]
+    mcp["MCP tools<br/>place_call, get_call, cancel_call"]
     web["Web page<br/>calls, approval, recordings"]
     mgr["Call manager<br/>approval, calling hours, queue"]
     subgraph session["Call session, one per call"]

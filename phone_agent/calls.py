@@ -91,6 +91,19 @@ def how_it_ended(seconds: float, ring_timeout: int, dialled: Dialled | None = No
             f"{ring_timeout} seconds of ringing we allow. Busy, switched off, rejected by the network, or "
             "their network stopped the ringing early.")
 PENDING_STATUSES = {"awaiting_approval", "scheduled"}  # not dialling yet, hold no slot
+# Hang-up causes that end the retries: trying again reaches the same thing.
+NO_SUCH_NUMBER = {1, 22, 28}  # unallocated, changed, not valid
+NETWORK_REFUSALS = {21, 27, 34, 38, 41, 42, 44, 58}  # twice running with the same one: stop
+
+
+def retry_stop(attempts: list[dict[str, Any]]) -> str | None:
+    """Why a call that didn't connect should not be tried again, or None."""
+    causes = [a.get("cause") for a in attempts]
+    if causes and causes[-1] in NO_SUCH_NUMBER:
+        return HANGUP_CAUSES.get(causes[-1], "the number can't be reached")
+    if len(causes) > 1 and causes[-1] == causes[-2] and causes[-1] in NETWORK_REFUSALS:
+        return "the network gave the same refusal twice running"
+    return None
 INBOUND_CONNECT_SECONDS = 30  # registered incoming call whose audio never arrives
 AUDIOSOCKET_HELLO_SECONDS = 5  # Asterisk sends the call's UUID at once; a silent socket isn't Asterisk
 # Only these may take an AudioSocket connection: an outbound call we dialled or an
@@ -123,11 +136,17 @@ class CallState:
     error: str | None = None
     # run_at, zone, ignore_hours (calling-hours check), approval: "not_needed" |
     # "needed" | "approved" | "rejected", approval_note, approved_at.
+    # retries (left), retry_minutes, attempts: [{at, note, cause}] when the call
+    # was placed with retries.
     schedule: dict[str, Any] = field(default_factory=dict)
     campaign: str | None = None  # placed for this campaign, or it was live when the call came in
     # callback_of / match (an incoming call), callbacks (the call it belongs to),
     # return_of / return_for / caller (a proposed return call). See campaigns.py.
     links: dict[str, Any] = field(default_factory=dict)
+    # For each answer, the transcript lines (1-based) after which it was set or
+    # changed: the other side's line the model had just heard.
+    sources: dict[str, list[int]] = field(default_factory=dict)
+    last_cause: int | None = None  # hang-up cause of the last attempt that didn't connect
     wake: asyncio.Event = field(default_factory=asyncio.Event)  # approved, rejected or cancelled
     connected: asyncio.Event = field(default_factory=asyncio.Event)
     conversation_over: asyncio.Event = field(default_factory=asyncio.Event)
@@ -150,6 +169,8 @@ class CallState:
                 i -= 1
         self.transcript.insert(i, (who, text))
         self.timings.insert(i, when)
+        if i < len(self.transcript) - 1:  # went in before later lines: their numbers moved
+            self.sources = {name: [n + 1 if n > i else n for n in lines] for name, lines in self.sources.items()}
         self.changed()
         return i < len(self.transcript) - 1
 
@@ -160,6 +181,17 @@ class CallState:
                 if not text.endswith("[interrupted]"):
                     self.transcript[i] = (who, text + " [interrupted]")
                 break
+
+    def set_answers(self, answers: dict[str, str]) -> None:
+        """Take the model's answers for this turn, noting for each one that is
+        new or changed which line of the other side it had just heard."""
+        heard = next((n for n in range(len(self.transcript), 0, -1) if self.transcript[n - 1][0] != "agent"), None)
+        for name, value in answers.items():
+            if heard and self.answers.get(name) != value:
+                lines = self.sources.setdefault(name, [])
+                if heard not in lines:
+                    lines.append(heard)
+        self.answers.update(answers)
 
     def set_outcome(self, outcome: str) -> None:
         if self.outcome is None:
@@ -205,6 +237,7 @@ class CallState:
             "schedule": self.schedule,
             "campaign": self.campaign,
             "links": self.links,
+            "sources": self.sources,
         }
 
 
@@ -239,13 +272,14 @@ class CallManager:
                    ignore_hours: bool = False, approved_by: str | None = None,
                    max_seconds: int | None = None, hide_number: bool | None = None,
                    campaign: str | None = None, links: dict[str, Any] | None = None,
-                   must_approve: bool = False) -> CallState:
+                   must_approve: bool = False, retries: int = 0, retry_minutes: int = 30) -> CallState:
         """Queue an outgoing call. It may first wait for the owner's approval
         (CALL_APPROVAL) and for run_at. approved_by: who already approved it.
         max_seconds: this call's time limit, if not MAX_CALL_SECONDS.
         hide_number: withhold our caller ID or show it; None: by the number's type.
         campaign: the open campaign it belongs to. must_approve: wait for the
-        owner even if the number was approved before (a proposed return call)."""
+        owner even if the number was approved before (a proposed return call).
+        retries: dial again this many times, retry_minutes apart, if it doesn't connect."""
         normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
         if hide_number and not self.can_hide_number:
             raise ValueError("can't hide the number: this server has no DIAL_HIDE_NUMBER_ENDPOINT or "
@@ -269,6 +303,8 @@ class CallManager:
             "max_seconds": max_seconds,
             "hide_number": hide_number,
         }
+        if retries > 0:
+            call.schedule.update(retries=retries, retry_minutes=retry_minutes, attempts=[])
         call.status = "awaiting_approval" if not why else "scheduled" if run_at and run_at > time.time() else "queued"
         self.calls[call.id] = call
         call.changed()
@@ -639,6 +675,18 @@ class CallManager:
         self.calls.pop(call_id, None)
         return self.db.delete_call(call_id) or call is not None
 
+    async def cancel(self, call_id: str) -> str | None:
+        """Cancel a call that hasn't been dialled: waiting for approval, for its
+        time, for a retry or for a free line. None if done, else why not."""
+        call = self.calls.get(call_id)
+        if call is None or call.status in FINAL_STATUSES:
+            return "no such call waiting: it has ended or never existed"
+        if call.status not in PENDING_STATUSES | {"queued"} or call.channel_id:
+            return "it is being dialled or is on the line: use hang_up"
+        call.set_outcome("cancelled")
+        await self.hang_up(call_id)
+        return None
+
     async def hang_up(self, call_id: str) -> bool:
         call = self.calls.get(call_id)
         if call is None or call.status in FINAL_STATUSES:
@@ -653,19 +701,22 @@ class CallManager:
 
     async def _run(self, call: CallState) -> None:
         try:
-            if not await self._go_ahead(call):
-                return
-            if call.status != "queued":
-                call.status = "queued"
-                call.changed()
-            if self._too_late(call):
-                return
-            if not await self._take_slot(call):
-                return  # cancelled while it waited for a free line
-            try:
-                await self._dial(call)
-            finally:
-                self._slots.release()
+            while True:
+                if not await self._go_ahead(call):
+                    return
+                if call.status != "queued":
+                    call.status = "queued"
+                    call.changed()
+                if self._too_late(call):
+                    return
+                if not await self._take_slot(call):
+                    return  # cancelled while it waited for a free line
+                try:
+                    await self._dial(call)
+                finally:
+                    self._slots.release()
+                if not self._try_again(call):
+                    return
         except Exception as exc:
             log.exception("call %s failed", call.id)
             call.status = "failed"
@@ -686,6 +737,32 @@ class CallManager:
             if call.connected.is_set():
                 self._email(call)
             self._forget(call)
+
+    def _try_again(self, call: CallState) -> bool:
+        """After an attempt of a call placed with retries: if it didn't connect
+        and another try is due, put the same call back to wait for it. A call
+        that connected, voicemail included, is never tried again."""
+        s = call.schedule
+        if "attempts" not in s or call.status != "not_answered" or call.cancel_requested:
+            return False
+        note = next((n for n in reversed(call.notes) if n.startswith(("Not connected", "Rang for"))), "")
+        s["attempts"].append({"at": time.time(), "note": note, "cause": call.last_cause})
+        left = s.get("retries") or 0
+        if left <= 0:
+            return False
+        due = time.time() + (s.get("retry_minutes") or 30) * 60
+        stop = retry_stop(s["attempts"]) or self.hours_error(
+            call.phone, s.get("zone") or self.cfg.timezone, bool(s.get("ignore_hours")), due)
+        if stop:
+            s["retries"] = 0
+            call.notes.append(f"Not tried again: {stop}")
+            return False
+        s.update(retries=left - 1, run_at=due)
+        call.status, call.outcome, call.channel_id, call.last_cause = "scheduled", None, None, None
+        log.info("call %s: attempt %d didn't connect, trying again in %d minutes", call.id, len(s["attempts"]),
+                 s.get("retry_minutes") or 30)
+        call.changed()
+        return True
 
     async def _take_slot(self, call: CallState) -> bool:
         """Wait for a free outgoing line. False if the owner cancels the call
@@ -792,6 +869,7 @@ class CallManager:
             call.status = "cancelled" if call.cancel_requested else "not_answered"
             call.set_outcome("not_answered")
             if not call.cancel_requested:
+                call.last_cause = dialled.cause[0] if dialled is not None and dialled.seen and dialled.cause else None
                 note = how_it_ended(time.monotonic() - dialled_at, self.cfg.ring_timeout_seconds, dialled)
                 log.info("call %s: %s", call.id, note)
                 call.notes.append(note)
