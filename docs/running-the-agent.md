@@ -111,7 +111,27 @@ The Code tab in Claude Desktop uses the same setup. Claude Desktop's chat connec
 
 Then ask it to run `check_setup`, and to call the test receptionist on 7999.
 
-The tools are `place_call`, `get_call`, `list_calls`, `hang_up` and `check_setup`. Calls take minutes, so Claude places a call and then polls `get_call`. The MCP server's own instructions tell it how to write a brief and report back, so a plain request like "ring these three motels and ask about a family room on the 12th" works.
+The tools are `place_call`, `get_call`, `list_calls`, `cancel_call`, `hang_up`, `get_status` and `check_setup`. Calls take minutes, so the client places a call and then polls `get_call`. The MCP server's own instructions tell it how to write a brief and report back, so a plain request like "ring these three motels and ask about a family room on the 12th" works.
+
+| Tool | What it does |
+| --- | --- |
+| `place_call` | Queues a call. `run_at` places it later. `retry_times` and `retry_interval_minutes` dial again if it doesn't connect |
+| `get_call` | Status, answers, notes and transcript of one call |
+| `list_calls` | Recent calls. `status="pending"` gives everything that hasn't ended; `before` pages back |
+| `cancel_call` | Drops a call that hasn't been dialled: waiting for approval, its time, its next retry or a free line |
+| `hang_up` | Ends a call that is ringing or on the line |
+| `get_status` | Calling hours, approval mode, which numbers may be dialled, limits, what is waiting. Tests nothing |
+| `check_setup` | Tests Piper, Whisper, the PBX and the model |
+
+A call placed with retries stays one call with one ID. Each attempt that didn't connect is listed under `attempts` with the reason the PBX gave, and on the call's page. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service (hang-up causes 1, 22, 28), when the network refuses twice running with the same cause, or when the next try would fall outside `CALL_HOURS`. A phone that is switched off (cause 20) is tried again.
+
+Every result carries `approval`: `not_needed`, `needed`, `approved` or `rejected`.
+
+`answer_sources` in a call's result maps each answer to transcript lines, counted from 1: what the other side had just said when the agent recorded or changed that answer. It says where to look. It does not say the answer is right, and there is no confidence value: a model's own "high" isn't worth a field.
+
+The tools carry MCP annotations for clients that ask before running one. `get_call`, `list_calls` and `get_status` are read-only. `place_call` is marked as reaching outside, `hang_up` and `cancel_call` as destructive. `check_setup` changes nothing but calls the models, so it costs a little.
+
+I added these after connecting ChatGPT through OpenAI's tunnel on 4 December 2026 and asking it what it missed. It hadn't found that `hang_up` also cancels a waiting call, and it asked for two rules that were already in the server's instructions, so those rules are now also in the descriptions of `place_call` and `get_call`.
 
 A person has to approve each call somewhere, because transcripts carry callers' words into the session that can dial. Either set `APPROVAL_TOKEN` (below), or don't add `place_call` to Claude Code's `permissions.allow` so it asks before every call. With approval in the agent, allowing all five tools is fine, and scheduled or unattended Claude runs can place calls that wait for you. More in [SECURITY.md](../SECURITY.md).
 
@@ -166,7 +186,7 @@ With `RECORDINGS_DIR` set, the recording is attached as a WAV once it has been l
 | `finished` | Someone, or something, was on the line. The outcome says how it went: `completed`, `declined`, `hung_up`, `time_limit`, `technical_failure` and so on. |
 | `not_answered` | It rang out, was busy or the network refused it. A note on the call gives the reason the PBX reported (busy, not in service, rejected, congestion) with its dial status and hang-up cause, or, when the PBX's event stream wasn't connected, how long it took and whether the ring time ran out. |
 | `failed` | It never got as far as a conversation, or broke: outside calling hours when it was due, the model unavailable before dialling, a PBX error, the container restarted mid-call. The call's error says which. |
-| `cancelled` | Nobody was reached and that was intended: you rejected it, nobody approved it in time (`expired`), or you stopped it with `hang_up` or the page before anyone answered. |
+| `cancelled` | Nobody was reached and that was intended: you rejected it, nobody approved it in time (`expired`), or you stopped it with `cancel_call`, `hang_up` or the page before anyone answered. |
 
 Stopping a call that is already talking ends it as `finished` with outcome `hung_up_by_owner`.
 

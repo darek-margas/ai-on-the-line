@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS calls (
     started REAL,
     ended REAL,
     error TEXT,
-    schedule TEXT                  -- JSON: run_at, calling-hours zone, approval
+    schedule TEXT,                 -- JSON: run_at, calling-hours zone, approval, retries, attempts
+    sources TEXT                   -- JSON {question: [transcript line numbers]}
 );
 CREATE TABLE IF NOT EXISTS approved_numbers (
     number TEXT PRIMARY KEY,       -- as dialled (after the dialling rules)
@@ -35,7 +36,7 @@ CREATE TABLE IF NOT EXISTS approved_numbers (
 );
 """
 
-JSON_COLUMNS = ("brief", "answers", "notes", "transcript", "timings", "schedule")
+JSON_COLUMNS = ("brief", "answers", "notes", "transcript", "timings", "schedule", "sources")
 PENDING = ("awaiting_approval", "scheduled")
 
 
@@ -51,6 +52,8 @@ class Database:
             self.conn.execute("ALTER TABLE calls ADD COLUMN timings TEXT")
         if "schedule" not in columns:  # databases from before 2026.11.2.0
             self.conn.execute("ALTER TABLE calls ADD COLUMN schedule TEXT")
+        if "sources" not in columns:  # databases from before answer_sources
+            self.conn.execute("ALTER TABLE calls ADD COLUMN sources TEXT")
         self.conn.commit()
 
     def fail_unfinished_calls(self) -> None:
@@ -109,6 +112,20 @@ class Database:
     def get_call(self, call_id: str) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
         return self._decode(row) if row else None
+
+    def find_calls(self, limit: int, statuses: tuple[str, ...] | None = None, exclude: bool = False,
+                   before: float | None = None) -> list[dict[str, Any]]:
+        """Newest first. statuses: only these, or with exclude all but these.
+        before: only calls created earlier than this."""
+        where, args = [], []
+        if statuses:
+            where.append(f"status {'NOT ' if exclude else ''}IN ({', '.join('?' for _ in statuses)})")
+            args += list(statuses)
+        if before is not None:
+            where.append("created < ?")
+            args.append(before)
+        sql = "SELECT * FROM calls" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created DESC LIMIT ?"
+        return [self._decode(r) for r in self.conn.execute(sql, (*args, limit)).fetchall()]
 
     def recent_calls(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM calls ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
