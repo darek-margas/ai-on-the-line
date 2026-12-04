@@ -19,9 +19,9 @@ services:
       - ./data:/data
       # Optional: the PBX's recordings, for the player, downloads, test samples and levelling.
       # Set RECORDINGS_DIR=/recordings in .env. Read-only (all of /var/spool/asterisk/monitor)
-      # or read-write (only monitor/phone-agent, mounted at /mnt/freepbx-monitor/phone-agent):
-      # docs/recordings.md compares the two.
+      # or read-write (only monitor/phone-agent): docs/recordings.md compares the two.
       # - /mnt/freepbx-monitor:/recordings:ro
+      # - /mnt/freepbx-monitor/phone-agent:/recordings/phone-agent
 
   # The agent's own Piper, so its speaking speed can differ from Home
   # Assistant's. Use it with WYOMING_TTS=piper:10200 in .env.

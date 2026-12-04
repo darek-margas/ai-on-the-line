@@ -111,16 +111,30 @@ mkdir -p /mnt/freepbx-monitor/phone-agent && systemctl daemon-reload
 ```
 
 ```yaml
-      - /mnt/freepbx-monitor:/recordings
+      - /mnt/freepbx-monitor/phone-agent:/recordings/phone-agent
 ```
 
-In both cases `RECORDINGS_DIR=/recordings` goes in `.env`. The path inside the container is the same, because the agent looks for `phone-agent/<id>.wav` under it.
+In both cases `RECORDINGS_DIR=/recordings` goes in `.env`. The agent looks for `phone-agent/<id>.wav` under it, so the read-write share is mounted one level down, at `/recordings/phone-agent`.
+
+Bind the mounted folder itself, as above, and not its parent `/mnt/freepbx-monitor`. With `x-systemd.automount` the folder is mounted the first time something reads it. Docker reads the folder it binds when the container starts, which triggers the mount; a mount point somewhere below the bound folder would be triggered inside the container, where it doesn't appear.
 
 Section 12 of the [PBX guide](asterisk-freepbx.md#12-recordings-in-the-container) has the same steps by hand, with the reasons for each mount option.
 
 ### Switching
 
-Run the installer again with the other option. Then on the agent's host change the `/etc/fstab` line, unmount the old mount, mount the new one, change the volume line in `docker-compose.yml` (`:ro` or not) and `docker compose up -d`.
+Run the installer again with the other option. Then on the agent's host stop the agent, unmount the old mount, change the `/etc/fstab` line, `systemctl daemon-reload`, change the volume line in `docker-compose.yml` to the one for the new mode, and `docker compose up -d`.
+
+After the switch the agent's log should say where levelled copies go, and after the next call the PBX should have the four files:
+
+```
+recordings: levelled here with /usr/local/bin/aotl-level; levelled copies go back to the PBX
+```
+
+```bash
+ls -la /var/spool/asterisk/monitor/phone-agent/<id>*
+```
+
+`<id>.wav` is the levelled version, `<id>-raw.wav` the mix as recorded, both owned by asterisk. I switched my own FreePBX 17 this way on 4 December 2026 and the first call after it came out like that, with the play button in call history pointing at the levelled file.
 
 Going from read-write back to read-only, calls levelled in the meantime keep the agent's version as `<id>.wav` on the PBX. Nothing is converted back.
 
@@ -174,6 +188,7 @@ cc -std=c11 -O2 -Wall -Wextra -o /usr/local/bin/aotl-level aotl-level.c -lm
 
 ## Not done yet
 
+- The installer's question and its two export lines have only been run in a sandbox. My PBX was set up by hand and switched by hand, following the steps on this page.
 - Hold music is measured with the speech. The program has `--skip` for it; the agent doesn't yet pass the hold periods it knows from the call.
 - One gain per side for the whole call. If a second person takes the handset and speaks much more quietly, they stay quieter.
 - The levelled copy is a WAV. A 100-minute call is about 100 MB and over the email attachment limit either way.

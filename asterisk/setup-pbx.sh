@@ -644,7 +644,7 @@ if [ "$DRY" = 0 ]; then
         echo "If /mnt/freepbx-monitor is mounted from an earlier read-only setup, take that line out of /etc/fstab and unmount it first."
         echo "  echo '$PBX_ADDR:$MON/phone-agent /mnt/freepbx-monitor/phone-agent nfs rw,soft,timeo=50,retrans=2,_netdev,nofail,x-systemd.automount 0 0' >> /etc/fstab"
         echo "  mkdir -p /mnt/freepbx-monitor/phone-agent && systemctl daemon-reload"
-        echo "  volumes: - /mnt/freepbx-monitor:/recordings"
+        echo "  volumes: - /mnt/freepbx-monitor/phone-agent:/recordings/phone-agent"
     fi
     [ "$SCREENER" = 1 ] && [ "$FREEPBX" = 1 ] && echo && echo "Screener: dial 7990 to try it. To route callers to it, add Admin > Custom Destinations > ai-on-the-line-screen,s,1."
     [ "$SCREENER" = 1 ] && echo "When the agent can't answer, callers $([ -n "$FALLBACK" ] && echo "go to $FALLBACK" || echo "hear a short apology (no --fallback)")."

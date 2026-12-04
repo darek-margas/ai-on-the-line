@@ -670,7 +670,7 @@ int main(int argc, char **argv)
             if (lim[i].lowest < lowest)
                 lowest = lim[i].lowest;
         printf("output: %.1f seconds at %u Hz, limiter took off up to %.1f dB\n", (double)longest / in[0].rate,
-               (unsigned)in[0].rate, -20.0 * log10(lowest > 1e-6 ? lowest : 1e-6));
+               (unsigned)in[0].rate, fabs(20.0 * log10(lowest > 1e-6 ? lowest : 1e-6)));
     }
     status = 0;
 
