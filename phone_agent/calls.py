@@ -29,6 +29,18 @@ log = logging.getLogger(__name__)
 SLOW_SAVE_SECONDS = 0.02  # one audio frame
 
 FINAL_STATUSES = {"finished", "not_answered", "failed", "cancelled"}
+
+
+def how_it_ended(seconds: float, ring_timeout: int) -> str:
+    """A note for a call that never connected. The PBX only tells us that the
+    channel went away, not why, so this says what the timing shows and no more:
+    a phone that rings until we give up is different from a call the other
+    side ends early."""
+    if seconds >= ring_timeout:
+        return f"Rang for {ring_timeout} seconds with no answer."
+    return (f"Not connected: the call was ended from their side after {round(seconds)} seconds, before the "
+            f"{ring_timeout} seconds of ringing we allow. Busy, switched off, rejected by the network, or "
+            "their network stopped the ringing early.")
 PENDING_STATUSES = {"awaiting_approval", "scheduled"}  # not dialling yet, hold no slot
 INBOUND_CONNECT_SECONDS = 30  # registered incoming call whose audio never arrives
 AUDIOSOCKET_HELLO_SECONDS = 5  # Asterisk sends the call's UUID at once; a silent socket isn't Asterisk
@@ -542,6 +554,7 @@ class CallManager:
         number = dial_string(call.phone, self.cfg.dial_rules, hide and endpoint == self.cfg.dial_endpoint)
         if hide:
             log.info("call %s: dialling with our caller ID withheld", call.id)
+        dialled_at = time.monotonic()
         try:
             await self.ari.originate(
                 endpoint.format(number=number),
@@ -568,6 +581,8 @@ class CallManager:
             # The owner hanging up while it rings also makes the channel vanish.
             call.status = "cancelled" if call.cancel_requested else "not_answered"
             call.set_outcome("not_answered")
+            if not call.cancel_requested:
+                call.notes.append(how_it_ended(time.monotonic() - dialled_at, self.cfg.ring_timeout_seconds))
             await self.ari.hangup(call.channel_id)
 
     def _email(self, call: CallState) -> None:

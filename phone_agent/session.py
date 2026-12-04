@@ -380,6 +380,27 @@ def person_greeting(text: str, seconds: float) -> bool:
     return seconds <= 4.0 or (seconds <= 10.0 and bool(PERSON_CUE.search(text)))
 
 
+# A voicemail greeting: nobody is coming, and the beep after it starts their
+# recording. "Press 2 to leave a message" is a menu and a person offering to take
+# a message asks it as a question; neither counts.
+VOICEMAIL_GREETING = re.compile(
+    r"\bleave (?:us |me )?(?:a |your )(?:\w+ ){0,2}message|\bafter the (?:tone|beep)\b|\bat the tone\b|"
+    r"\brecord your message|\bvoice ?mail\b|\bmessage ?bank\b",
+    re.I,
+)
+VOICEMAIL_EVENT = (
+    "This sounds like a voicemail greeting: nobody is on the line and the beep after it starts "
+    "their recording. Follow the voicemail rule. If it is clearly something else (a menu, or a "
+    "queue offering to take a message), carry on as usual."
+)
+
+
+def voicemail_greeting(text: str) -> bool:
+    return bool(VOICEMAIL_GREETING.search(text)) and not (
+        MENU_WORDS.search(text) or PERSON_CUE.search(text) or text.rstrip().endswith("?")
+    )
+
+
 def recorded_greeting(text: str) -> bool:
     """First words that sound like the start of a recording ("Hi, welcome to Optus
     Sales."): a privacy notice or a voice bot usually follows. Not a menu (that
@@ -449,6 +470,9 @@ class CallSession:
         # The call opened with a recorded-sounding greeting: wait a moment to see
         # whether the recording carries on or a person is waiting for us.
         self._greeting_pause = False
+        # We heard a voicemail greeting and haven't spoken to anyone: if the model
+        # doesn't end the call, the first quiet stretch does.
+        self._voicemail = False
         self._notice_given = False  # our recording notice, said once to their machine
         self.barge_in = barge_in
 
@@ -680,7 +704,14 @@ class CallSession:
                     continue
                 await self._recording_notice(text)
                 self._heard_since_we_spoke.append(text)  # a hold message may loop from here
-                if recorded_greeting(text):
+                voicemail = voicemail_greeting(text)
+                if voicemail:
+                    # "Please leave a message and we'll get back to you": nothing more
+                    # is coming. On 4 December this was taken for the start of a queue
+                    # and the call sat silent on someone's voicemail for four minutes.
+                    log.info("call %s: voicemail greeting", call.id)
+                    self._voicemail = True
+                elif recorded_greeting(text):
                     # "Hi, welcome to Optus Sales.": likely a recording with more to come.
                     # Treat what follows like a queue; quiet right after it means a person.
                     log.info("call %s: greeting sounds recorded; listening on", call.id)
@@ -688,7 +719,8 @@ class CallSession:
                     self._greeting_pause = True
                     continue
                 item = None  # already transcribed: let the dialog look at it
-                event = "The call was just answered; their first words are at the end of the conversation."
+                event = VOICEMAIL_EVENT if voicemail else (
+                    "The call was just answered; their first words are at the end of the conversation.")
                 turn_ready = True
             else:
                 turn_ready = forced
@@ -710,6 +742,12 @@ class CallSession:
                     # you still there?" just before it finished.)
                     silent_for = 0
                     continue
+                if self._voicemail and not self._introduced():
+                    # Quiet after a voicemail greeting, and the model didn't end the
+                    # call: their machine is recording us. Go.
+                    log.info("call %s: quiet after a voicemail greeting; ending", call.id)
+                    call.set_outcome("voicemail")
+                    return
                 if self._greeting_pause:
                     # They stopped after the greeting: a person, waiting for us.
                     log.info("call %s: quiet after the greeting; introducing", call.id)
@@ -791,6 +829,12 @@ class CallSession:
                 if all(is_hold_sound(h) for h in said):
                     # Hold tones ("Beep."): nothing to answer.
                     self._on_hold = True
+                    continue
+                if not self._voicemail and not self._introduced() and voicemail_greeting(joined):
+                    log.info("call %s: voicemail greeting", call.id)
+                    self._voicemail = True
+                    self._heard_since_we_spoke.extend(said)
+                    pending_event = VOICEMAIL_EVENT
                     continue
                 if self._on_hold and not self._introduced() and (
                     is_promo(joined) or sounds_recorded(joined)
@@ -918,6 +962,8 @@ class CallSession:
             self._superseded_event = None
             if turn is None:
                 return
+            if self._voicemail and (turn.say or turn.dtmf) and not turn.end_call:
+                self._voicemail = False  # the model took it for something else and is dealing with it
             if not turn.say and not turn.dtmf and not turn.end_call and self._person_waiting():
                 # A person picked up (maybe mid hold message) and the dialog chose silence.
                 log.info("call %s: person on the line but no reply chosen; introducing", call.id)
@@ -950,7 +996,11 @@ class CallSession:
                     # person on the other end would notice the missing goodbye.
                     log.info("call %s: ending without a goodbye; adding one", call.id)
                     await self._say("Thanks, bye!")
-                if await self._still_talking_after_goodbye():
+                if turn.outcome == "voicemail":
+                    # A machine: let our message (if any) finish and go. Its beep isn't
+                    # someone carrying on after our goodbye.
+                    await self._wait_drained(timeout=20)
+                elif await self._still_talking_after_goodbye():
                     pending_event = (
                         "They kept talking after your goodbye (their words are at the end of the "
                         "conversation). Respond to what they said properly; wrap up again only once "

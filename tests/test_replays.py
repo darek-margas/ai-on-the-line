@@ -9,11 +9,11 @@ import asyncio
 import time
 import uuid
 
-from phone_agent.calls import CallState
+from phone_agent.calls import CallState, how_it_ended
 from phone_agent.db import Database
 from phone_agent.dialog import Brief, Turn
 from phone_agent import session as session_mod
-from phone_agent.session import CallSession
+from phone_agent.session import CallSession, voicemail_greeting
 
 from test_call_flow import FakeDialog, FakeSpeech
 
@@ -37,11 +37,13 @@ class Model(FakeDialog):
     def __init__(self, choose, seconds: float = 0.0):
         super().__init__()
         self.choose, self.seconds, self.saw = choose, seconds, []
+        self.events: list[str] = []
 
     async def next_turn(self, brief, transcript, answers, event, notes=None, on_sentence=None):
         self.calls += 1
         last = next((text for who, text in reversed(transcript) if who == "callee"), "")
         self.saw.append(last)
+        self.events.append(event)
         await asyncio.sleep(self.seconds)
         chosen = self.choose(transcript)
         if isinstance(chosen, Turn):
@@ -359,3 +361,54 @@ def test_thank_you_for_your_call_opens_a_recording():
     assert not person_greeting("Thank you for your call.", 1.5)
     assert recorded_greeting("Thank you for your call.")
     assert not person_greeting("Sorry, we are unable to take your call.", 3.0)
+
+
+NOBLE_VOICEMAIL = ("You have reached Noble Tours Australia. Please leave a message and we'll get back to you "
+                   "as soon as possible. Thank you.")
+
+
+def hangs_up_on_voicemail(transcript) -> Turn:
+    return Turn(say="", dtmf="", answers={}, notes="", end_call=True, outcome="voicemail")
+
+
+async def test_a_voicemail_greeting_goes_to_the_model_and_ends_the_call(tmp_path):
+    """4 December, a tour operator's mobile: the greeting was taken for a recording
+    with more to come, the beep kept the call "on hold", and the agent stayed
+    silent on their voicemail for four minutes until the hold limit ran out."""
+    replay = Replay(tmp_path, hangs_up_on_voicemail)
+    await replay.run([(0.1, NOBLE_VOICEMAIL, 8.0), (0.3, "Beep.", 0.5)])
+    assert replay.spoken() == []
+    assert "voicemail greeting" in replay.model.events[0]
+    assert replay.session.call.outcome == "voicemail"
+
+
+async def test_quiet_after_a_voicemail_greeting_ends_the_call_without_the_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_mod, "LISTEN_SECONDS", 0.3)
+    replay = Replay(tmp_path, silent)  # the model says nothing and doesn't end the call
+    await replay.run([(0.1, NOBLE_VOICEMAIL, 8.0), (0.2, "Beep.", 0.5)], then=1.0)
+    assert replay.spoken() == []
+    assert replay.session.call.outcome == "voicemail"
+
+
+async def test_a_voicemail_greeting_after_a_recorded_welcome(tmp_path):
+    replay = Replay(tmp_path, hangs_up_on_voicemail)
+    await replay.run([(0.1, "Welcome to Riverside Holiday Park.", 3.0),
+                      (0.2, "We can't take your call right now. Please leave your name and number after the tone.", 6.0)])
+    assert replay.spoken() == []
+    assert replay.session.call.outcome == "voicemail"
+
+
+def test_what_counts_as_a_voicemail_greeting():
+    assert voicemail_greeting(NOBLE_VOICEMAIL)
+    assert voicemail_greeting("Hi, you've reached Sam's voicemail.")
+    assert voicemail_greeting("The person you are calling is not available. Please record your message after the tone.")
+    # a menu wants a key, and a person offering to take a message asks
+    assert not voicemail_greeting("To leave a message, press 2.")
+    assert not voicemail_greeting("He's out at the moment, would you like to leave a message?")
+    assert not voicemail_greeting("Thank you for calling. Your call is important to us.")
+
+
+def test_the_note_on_a_call_that_never_connected():
+    assert how_it_ended(45.2, 45) == "Rang for 45 seconds with no answer."
+    early = how_it_ended(22.4, 45)
+    assert "after 22 seconds" in early and "rejected by the network" in early
