@@ -5,6 +5,8 @@ approval in every result, where answers came from, a status read, annotations.""
 
 import asyncio
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -38,8 +40,9 @@ async def test_pending_view_and_cancel(tmp_path):
     manager, ari, mcp = app(tmp_path)
     waiting = await place(mcp, "02 5550 0000")
     assert waiting["status"] == "awaiting_approval" and waiting["approval"] == "needed"
-    later = await place(mcp, "7999", run_at=time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 7200)),
-                        callee_timezone=None)
+    # In the server's timezone, whatever the machine running the test is set to.
+    in_two_hours = datetime.fromtimestamp(time.time() + 7200, ZoneInfo(manager.cfg.timezone))
+    later = await place(mcp, "7999", run_at=in_two_hours.strftime("%Y-%m-%d %H:%M"))
     assert later["status"] == "scheduled" and later["approval"] == "not_needed"
     await asyncio.sleep(0.05)  # so "created" differs
     done = await place(mcp, "7998")
