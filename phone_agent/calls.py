@@ -13,7 +13,9 @@ from zoneinfo import ZoneInfo
 
 from . import audiosocket as ass
 from .ami import Ami
+from . import campaigns
 from .ari import Ari, AriEvents, Dialled
+from .campaigns import Campaign
 from .config import Config
 from .db import Database
 from .dialog import Brief, Dialog
@@ -122,6 +124,10 @@ class CallState:
     # run_at, zone, ignore_hours (calling-hours check), approval: "not_needed" |
     # "needed" | "approved" | "rejected", approval_note, approved_at.
     schedule: dict[str, Any] = field(default_factory=dict)
+    campaign: str | None = None  # placed for this campaign, or it was live when the call came in
+    # callback_of / match (an incoming call), callbacks (the call it belongs to),
+    # return_of / return_for / caller (a proposed return call). See campaigns.py.
+    links: dict[str, Any] = field(default_factory=dict)
     wake: asyncio.Event = field(default_factory=asyncio.Event)  # approved, rejected or cancelled
     connected: asyncio.Event = field(default_factory=asyncio.Event)
     conversation_over: asyncio.Event = field(default_factory=asyncio.Event)
@@ -197,6 +203,8 @@ class CallState:
             "ended": self.ended,
             "error": self.error,
             "schedule": self.schedule,
+            "campaign": self.campaign,
+            "links": self.links,
         }
 
 
@@ -229,17 +237,29 @@ class CallManager:
 
     def start_call(self, phone: str, brief: Brief, run_at: float | None = None, zone: str | None = None,
                    ignore_hours: bool = False, approved_by: str | None = None,
-                   max_seconds: int | None = None, hide_number: bool | None = None) -> CallState:
+                   max_seconds: int | None = None, hide_number: bool | None = None,
+                   campaign: str | None = None, links: dict[str, Any] | None = None,
+                   must_approve: bool = False) -> CallState:
         """Queue an outgoing call. It may first wait for the owner's approval
         (CALL_APPROVAL) and for run_at. approved_by: who already approved it.
         max_seconds: this call's time limit, if not MAX_CALL_SECONDS.
-        hide_number: withhold our caller ID or show it; None: by the number's type."""
+        hide_number: withhold our caller ID or show it; None: by the number's type.
+        campaign: the open campaign it belongs to. must_approve: wait for the
+        owner even if the number was approved before (a proposed return call)."""
         normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
         if hide_number and not self.can_hide_number:
             raise ValueError("can't hide the number: this server has no DIAL_HIDE_NUMBER_ENDPOINT or "
                              "DIAL_HIDE_NUMBER_PREFIX set")
-        why = approved_by or self.auto_approval(phone)
-        call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db)
+        if campaign is not None:
+            belongs = self.get_campaign(campaign)
+            if belongs is None or not belongs.is_open():
+                raise ValueError(f"campaign {campaign} isn't open")
+            brief.may_share = brief.may_share + [item for item in belongs.may_share if item not in brief.may_share]
+            if not self.hides_number(phone, hide_number) and campaigns.VOICEMAIL_CLOSING not in brief.context:
+                brief.context += campaigns.VOICEMAIL_CLOSING  # they can only ring back a number they can see
+        why = None if must_approve else approved_by or self.auto_approval(phone)
+        call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db,
+                         campaign=campaign, links=dict(links or {}))
         call.schedule = {
             "run_at": run_at,
             "zone": zone or self.cfg.timezone,
@@ -262,6 +282,140 @@ class CallManager:
         task = asyncio.create_task(self._run(call))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    # Campaigns (campaigns.py)
+
+    def callback_settings(self) -> campaigns.Settings:
+        cfg = self.cfg
+        return campaigns.Settings(
+            threshold=cfg.callback_threshold, margin=cfg.callback_margin, aliases=cfg.callback_aliases or {},
+            never=cfg.callback_never or campaigns.NEVER_RING_BACK, never_types=tuple(cfg.callback_never_types or ()),
+            returns_per_call=cfg.callback_returns_per_call, returns_per_day=cfg.callback_returns_per_day,
+            returns_per_caller=cfg.callback_returns_per_caller)
+
+    def get_campaign(self, campaign_id: str) -> Campaign | None:
+        row = self.db.get_campaign(campaign_id)
+        return campaigns.from_row(row) if row else None
+
+    def open_campaign_now(self) -> Campaign | None:
+        """The campaign that is open, approved or not. One at a time."""
+        rows = self.db.open_campaigns(time.time())
+        return campaigns.from_row(rows[0]) if rows else None
+
+    def live_campaign(self) -> Campaign | None:
+        campaign = self.open_campaign_now()
+        return campaign if campaign and campaign.is_live() else None
+
+    def open_campaign(self, name: str, purpose: str, days: float, questions: dict[str, str], may_share: list[str],
+                      incoming_share: list[str], approved_by: str | None = None) -> Campaign:
+        """ValueError if one is already open or the window is out of range.
+        Until the owner approves it (unless approval is off) calls can be placed
+        for it, but incoming calls are not told about it."""
+        current = self.open_campaign_now()
+        if current is not None:
+            raise ValueError(f"campaign {current.name!r} is still open; close it first. One campaign at a time: "
+                             "two would put two purposes in front of every caller.")
+        if not name.strip() or not purpose.strip():
+            raise ValueError("a campaign needs a name and a purpose")
+        if not 0 < days <= self.cfg.campaign_max_days:
+            raise ValueError(f"days must be between 0 and {self.cfg.campaign_max_days} (CAMPAIGN_MAX_DAYS)")
+        campaign = campaigns.new_campaign(name, purpose, days, questions, may_share, incoming_share,
+                                          approved=bool(approved_by) or self.cfg.call_approval == "off")
+        self.db.save_campaign(campaign.to_row())
+        return campaign
+
+    def approve_campaign(self, campaign_id: str) -> bool:
+        campaign = self.get_campaign(campaign_id)
+        if campaign is None or not campaign.is_open() or campaign.approved is not None:
+            return False
+        campaign.approved = time.time()
+        self.db.save_campaign(campaign.to_row())
+        return True
+
+    def close_campaign(self, campaign_id: str) -> bool:
+        campaign = self.get_campaign(campaign_id)
+        if campaign is None or campaign.closed is not None:
+            return False
+        campaign.closed = time.time()
+        self.db.save_campaign(campaign.to_row())
+        return True
+
+    def campaign_calls(self, campaign_id: str) -> list[dict[str, Any]]:
+        """A campaign's calls, oldest first; a call still held in memory as it is now."""
+        return [self.calls[row["id"]].to_row() if row["id"] in self.calls else row
+                for row in self.db.campaign_calls(campaign_id)]
+
+    def _link(self, call_id: str, change) -> None:
+        """Change a call's links where it is stored and, if we still hold the
+        call in memory, there too: the pages read the copy in memory first."""
+        self.db.update_links(call_id, change)
+        held = self.calls.get(call_id)
+        if held is not None:
+            change(held.links)
+
+    def handle_callback(self, row: dict[str, Any]) -> dict[str, Any]:
+        """An incoming call has ended while a campaign was live: find the call it
+        returns, attach what the caller said to it, and propose a return call if
+        that call left questions open. Code only: no model reads the caller's
+        words here, and the number rung back is the one dialled before, never
+        the one that rang in. Returns what it did, for the log and the tests."""
+        if not self.cfg.callbacks:
+            return {"matched": None, "why": "CALLBACKS is off"}
+        campaign = self.get_campaign(row["campaign"])
+        if campaign is None:
+            return {"matched": None, "why": "no such campaign"}
+        answers = row.get("answers") or {}
+        settings = self.callback_settings()
+        match = campaigns.match_callback(self.db.campaign_calls(campaign.id), row["phone"],
+                                         str(answers.get("organisation") or ""), self.cfg.dial_rules, settings)
+        if match is None:
+            log.info("call %s: no call in campaign %s matches it", row["id"], campaign.id[:8])
+            return {"matched": None, "why": "no match"}
+        original = match.call
+        said = campaigns.what_they_said(answers)
+        self._link(row["id"], lambda links: links.update(
+            callback_of=original["id"], match=match.how, score=match.score))
+        self._link(original["id"], lambda links: links.setdefault("callbacks", []).append(
+            {"call": row["id"], "at": row.get("ended") or time.time(), "how": match.how, "said": said}))
+        log.info("call %s: returns call %s (by %s)", row["id"], original["id"], match.how)
+        result = {"matched": original["id"], "how": match.how, "score": match.score, "return_call": None}
+
+        if not campaign.is_open():
+            result["why"] = "the campaign has closed"
+            return result
+        if self.cfg.call_approval == "off":
+            # Nobody would look at a call that a stranger's ring caused. The
+            # callback is on the campaign; whoever reads it can place the call.
+            result["why"] = "CALL_APPROVAL is off, so no call is placed without being asked for"
+            return result
+        if original["status"] not in FINAL_STATUSES:
+            result["why"] = "the original call hasn't ended yet"
+            return result
+        brief = campaigns.return_brief(original, said, self.cfg.owner_name)
+        if brief is None:
+            result["why"] = "the original call left no question open"
+            return result
+        try:
+            caller = number_identity(row["phone"], self.cfg.dial_rules)
+        except ValueError:
+            caller = None  # withheld, or not a number we would dial
+        limit = campaigns.returns_allowed(original, self.db.calls_since(time.time() - 86400), caller, settings)
+        if limit:
+            log.info("call %s: no return call proposed: %s", row["id"], limit)
+            result["why"] = limit
+            return result
+        schedule = original.get("schedule") or {}
+        try:
+            proposed = self.start_call(
+                original["phone"], brief, zone=schedule.get("zone"), max_seconds=schedule.get("max_seconds"),
+                hide_number=schedule.get("hide_number"), campaign=campaign.id, must_approve=True,
+                links={"return_of": original["id"], "return_for": row["id"], "caller": caller})
+        except (ValueError, RuntimeError) as exc:
+            result["why"] = str(exc)
+            return result
+        log.info("call %s: proposed return call %s to the number dialled before", row["id"], proposed.id)
+        result["return_call"] = proposed.id
+        return result
 
     def auto_approval(self, phone: str) -> str | None:
         """Why a call to this number needs no approval, or None if it does."""
@@ -320,7 +474,8 @@ class CallManager:
         rows = self.db.pending_calls()
         for row in rows:
             call = CallState(id=row["id"], phone=row["phone"], brief=Brief(**row["brief"]), owner=self.cfg.owner_name,
-                             db=self.db, created=row["created"], status=row["status"], schedule=row["schedule"] or {})
+                             db=self.db, created=row["created"], status=row["status"], schedule=row["schedule"] or {},
+                             campaign=row.get("campaign"), links=row.get("links") or {})
             self.calls[call.id] = call
             self._spawn(call)
         return len(rows)
@@ -377,11 +532,14 @@ class CallManager:
             raise RuntimeError("busy")
         if self.db.get_call(call_id) is not None:
             raise ValueError("call id already used")  # never replace an ended call's record
+        # The screener hears about a campaign only while one is open and approved.
+        live = self.live_campaign()
         brief = PROFILES[profile](
             self.cfg.owner_name, caller, diverted_from, bio=self.cfg.owner_bio, pronouns=self.cfg.owner_pronouns,
-            recording_notice=self.cfg.screener_recording_notice,
+            recording_notice=self.cfg.screener_recording_notice, campaign=live,
         )
-        call = CallState(id=call_id, phone=caller or "withheld", brief=brief, owner=self.cfg.owner_name, db=self.db)
+        call = CallState(id=call_id, phone=caller or "withheld", brief=brief, owner=self.cfg.owner_name, db=self.db,
+                         campaign=live.id if live else None)
         call.status = "ringing"
         self.calls[call.id] = call
         call.changed()
@@ -647,6 +805,11 @@ class CallManager:
         task.add_done_callback(self._tasks.discard)
 
     async def _after_call(self, row: dict, direction: str) -> None:
+        if direction == "inbound" and row.get("campaign"):
+            try:
+                self.handle_callback(row)
+            except Exception:
+                log.warning("call %s: looking for the call it returns failed", row["id"], exc_info=True)
         if self.cfg.recordings_dir and row.get("recording"):
             await level_recording(self.cfg, row["id"], row["recording"])
         if wants_email(self.cfg, direction):

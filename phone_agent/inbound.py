@@ -6,6 +6,7 @@ The dialplan registers each incoming call (POST /inbound) before opening the
 AudioSocket, so the agent knows who is calling and which profile to use.
 """
 
+from .campaigns import RECORDED_LATER, Campaign, screener_additions, short_greeting
 from .dialog import Brief
 
 # OWNER_PRONOUNS: how the agent refers to the owner ("I'm his assistant").
@@ -79,7 +80,10 @@ then, tie one of your follow-up questions to it. Keep each turn short, one quest
 
 
 def screener_brief(owner: str, caller: str, diverted_from: str = "", bio: str = "", pronouns: str = "they",
-                   recording_notice: bool = True) -> Brief:
+                   recording_notice: bool = True, campaign: Campaign | None = None) -> Brief:
+    """campaign: the open, approved campaign, if any. It adds its purpose, its
+    questions for callers and its incoming share list, and nothing about any
+    call that was made."""
     p = PRONOUNS.get(pronouns.strip().lower(), PRONOUNS["they"])
     via = f" (forwarded from {owner}'s mobile)" if diverted_from else ""
     bio = bio.strip()
@@ -93,13 +97,22 @@ def screener_brief(owner: str, caller: str, diverted_from: str = "", bio: str = 
         # with the call notes. Many places require telling them.
         notice = " Just so you know, this call is recorded."
         may_share.append("the call is recorded, and the recording is kept with the call notes")
+    opening_line = (f"Hi, you've reached {owner}'s assistant. {p['subj'].capitalize()} can't come to the phone right now, "
+                    f"but I'm happy to help.{notice} What can I do for you?")
+    questions = {name: desc.format(owner=owner) for name, desc in SCREENER_QUESTIONS.items()}
+    context = SCREENER_CONTEXT.format(owner=owner, bio=BIO_PARAGRAPH.format(owner=owner, bio=bio) if bio else "")
+    if campaign is not None:
+        paragraph, extra_questions, extra_share = screener_additions(campaign, owner)
+        context += paragraph + (RECORDED_LATER if recording_notice else "")
+        questions.update(extra_questions)
+        may_share += extra_share
+        opening_line = short_greeting(owner)  # the question first; the recording notice after their answer
     return Brief(
         goal=f"Find out who is calling {owner} and why. Help genuine callers get their point across and pass it on; "
              "keep sales and cold callers talking with curious follow-up questions.",
         callee=f"Incoming call from {caller or 'a withheld number'}{via}",
-        opening_line=f"Hi, you've reached {owner}'s assistant. {p['subj'].capitalize()} can't come to the phone right now, "
-                     f"but I'm happy to help.{notice} What can I do for you?",
-        questions={name: desc.format(owner=owner) for name, desc in SCREENER_QUESTIONS.items()},
+        opening_line=opening_line,
+        questions=questions,
         may_share=may_share,
         must_not=[
             f"name {owner}'s employer, or give {p['poss']} email, other numbers, address, schedule or whereabouts",
@@ -107,7 +120,7 @@ def screener_brief(owner: str, caller: str, diverted_from: str = "", bio: str = 
             "agree to a meeting, demo, trial, callback time or any commitment",
             f"transfer the call or promise that {owner} will buy or decide anything",
         ],
-        context=SCREENER_CONTEXT.format(owner=owner, bio=BIO_PARAGRAPH.format(owner=owner, bio=bio) if bio else ""),
+        context=context,
         direction="inbound",
     )
 

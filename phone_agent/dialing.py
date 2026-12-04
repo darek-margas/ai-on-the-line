@@ -106,6 +106,12 @@ def hides_number(phone: str, rules: DialRules | None = None) -> bool:
     """Whether this number is of a type we don't show our caller ID to, when the
     call doesn't say. Call centres log the number that rang."""
     rules = rules or DialRules()
+    return number_is_type(phone, rules, rules.hide_number_for)
+
+
+def number_is_type(phone: str, rules: DialRules, names) -> bool:
+    """Whether the number is of one of these types ("shared_cost", "toll_free",
+    ...). Never for an extension. ValueError as normalize_number."""
     number, full = _checked(phone, rules)
     if is_extension(number, rules):
         return False
@@ -113,7 +119,7 @@ def hides_number(phone: str, rules: DialRules | None = None) -> bool:
         kind = phonenumbers.number_type(phonenumbers.parse(full, rules.country.upper()))
     except phonenumbers.NumberParseException:
         return False  # allowed by DIAL_ALLOW_PATTERN only: type unknown
-    return any(kind in TYPES.get(name, set()) for name in rules.hide_number_for)
+    return any(kind in TYPES.get(name, set()) for name in names)
 
 
 def dial_string(phone: str, rules: DialRules | None = None, hide: bool = False) -> str:

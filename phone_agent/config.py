@@ -129,6 +129,18 @@ class Config:
     email_from: str = ""
     email_calls: str = "inbound"  # "inbound" or "all"
     email_max_mb: float = 15.0  # bigger recordings are linked, not attached
+    # Campaigns and the callbacks that come in while one is open (campaigns.py). None of these is a
+    # secret: a threshold can be measured from outside. The limits are what stop guessing.
+    callbacks: bool = True  # match callbacks to calls and propose return calls
+    campaign_max_days: int = 14
+    callback_threshold: float = 0.72
+    callback_margin: float = 0.12
+    callback_aliases: dict = None  # as Whisper hears a name -> as it is written
+    callback_never: tuple = None  # organisations that never get a return call; None: the built-in list
+    callback_never_types: tuple = ("shared_cost", "toll_free", "premium")
+    callback_returns_per_call: int = 1
+    callback_returns_per_day: int = 5
+    callback_returns_per_caller: int = 1
     # The program that levels a call's recording (level.py); "off" to leave it to the PBX.
     leveller: str = "aotl-level"
     # Our own levelled copies (kept when the recordings mount is read-only): days to keep, 0 = for good.
@@ -194,10 +206,36 @@ class Config:
             email_calls=_email_calls(),
             email_max_mb=float(_env("EMAIL_MAX_MB", "15")),
             leveller=_env("LEVELLER", "aotl-level").strip(),
+            callbacks=_env("CALLBACKS", "on").strip().lower() not in ("off", "false", "no", "0"),
+            campaign_max_days=int(_env("CAMPAIGN_MAX_DAYS", "14")),
+            callback_threshold=float(_env("CALLBACK_THRESHOLD", "0.72")),
+            callback_margin=float(_env("CALLBACK_MARGIN", "0.12")),
+            callback_aliases=_pairs(_env("CALLBACK_NAME_ALIASES", "")),
+            callback_never=_names(_env("CALLBACK_NEVER", "")),
+            callback_never_types=tuple(_names(_env("CALLBACK_NEVER_NUMBER_TYPES", "shared_cost,toll_free,premium")) or ()),
+            callback_returns_per_call=int(_env("CALLBACK_RETURNS_PER_CALL", "1")),
+            callback_returns_per_day=int(_env("CALLBACK_RETURNS_PER_DAY", "5")),
+            callback_returns_per_caller=int(_env("CALLBACK_RETURNS_PER_CALLER", "1")),
             levelled_keep_days=int(_env("LEVELLED_KEEP_DAYS", "0")),
             public_url=_env("PUBLIC_URL", f"http://localhost:{_env('HTTP_PORT', '8090')}").rstrip("/"),
             **_approval(),
         )
+
+
+def _names(value: str) -> tuple | None:
+    """A comma-separated list; None when empty, which means "the default"."""
+    names = tuple(part.strip() for part in value.split(",") if part.strip())
+    return names or None
+
+
+def _pairs(value: str) -> dict:
+    """"tasman holiday pastor=Tasman Holiday Parks; nicolas=Nicholas"."""
+    pairs = {}
+    for part in value.split(";"):
+        heard, sep, written = part.partition("=")
+        if sep and heard.strip() and written.strip():
+            pairs[heard.strip()] = written.strip()
+    return pairs
 
 
 def _keep_warm(value: str) -> int:
