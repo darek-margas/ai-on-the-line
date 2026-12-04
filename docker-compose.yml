@@ -17,8 +17,10 @@ services:
     volumes:
       # Create it first for the container's user: mkdir -p data && sudo chown 10001 data
       - ./data:/data
-      # Optional: FreePBX's /var/spool/asterisk/monitor (the whole folder), for the player,
-      # downloads and test samples. Set RECORDINGS_DIR=/recordings in .env.
+      # Optional: the PBX's recordings, for the player, downloads, test samples and levelling.
+      # Set RECORDINGS_DIR=/recordings in .env. Read-only (all of /var/spool/asterisk/monitor)
+      # or read-write (only monitor/phone-agent, mounted at /mnt/freepbx-monitor/phone-agent):
+      # docs/recordings.md compares the two.
       # - /mnt/freepbx-monitor:/recordings:ro
 
   # The agent's own Piper, so its speaking speed can differ from Home

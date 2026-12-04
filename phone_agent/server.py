@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from .ari import Ari, AriEvents
+from .level import find_leveller, levelled_copy, recording_file, writable
 from .auth import TokenAuth
 from .calls import FINAL_STATUSES, CallManager
 from .config import Config
@@ -590,7 +591,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         call = manager.get(request.path_params["call_id"])
         if not (cfg.recordings_dir and call and call["recording"]):
             return Response(status_code=404)
-        path = os.path.join(cfg.recordings_dir, call["recording"])
+        path = recording_file(cfg, call["recording"])
         if not os.path.isfile(path):
             return Response(status_code=404)
         return FileResponse(path, media_type="audio/wav")
@@ -604,7 +605,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             return Response(status_code=404)
         day = when(call["started"] or call["created"], "%Y-%m-%d")
         with_audio = request.query_params.get("audio") != "0"
-        body = await asyncio.to_thread(call_sample, call, cfg.owner_name, cfg.recordings_dir if with_audio else "")
+        body = await asyncio.to_thread(call_sample, call, cfg.owner_name, cfg.recordings_dir if with_audio else "",
+                                       levelled_copy(cfg, call["recording"]) if call["recording"] else "")
         name = f"ai-on-the-line-sample-{day}-{call['id'][:8]}{'' if with_audio else '-transcript'}.zip"
         return Response(body, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename={name}"})
 
@@ -615,7 +617,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         call = manager.get(request.path_params["call_id"])
         if not (cfg.recordings_dir and call and call["recording"]):
             return Response(status_code=404)
-        path = os.path.join(cfg.recordings_dir, call["recording"])
+        path = recording_file(cfg, call["recording"])
         if not os.path.isfile(path):
             return Response(status_code=404)
         # A long recording is tens of megabytes: reading and rewriting it here
@@ -828,6 +830,11 @@ async def main() -> None:
     pbx_events = asyncio.create_task(manager.events.run())  # noqa: F841
     mcp = build_app(cfg, manager, db, speech, dialog, ari, inbound_dialog)
     log.info("call approval: %s", cfg.call_approval)
+    if cfg.recordings_dir:
+        folder = os.path.join(cfg.recordings_dir, "phone-agent")
+        log.info("recordings: %s; levelled copies go %s",
+                 "levelled here with " + str(find_leveller(cfg)) if find_leveller(cfg) else "not levelled here",
+                 "back to the PBX" if writable(folder) else f"to {cfg.data_dir}/recordings")
     global APPROVALS
     APPROVALS = cfg.call_approval != "off"
     waiting = manager.resume_pending()

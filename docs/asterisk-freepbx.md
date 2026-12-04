@@ -32,7 +32,7 @@ Options worth knowing:
 - `--screener --token <API_TOKEN>` adds incoming calls: test extension 7990, and a context `ai-on-the-line-screen,s,1` to add under Admin → Custom Destinations and pick in an inbound route. The token is needed the first time and remembered after that.
 - `--fallback ext-local,vmu101,1` sends callers to 101's voicemail when the agent can't answer. Without a fallback they hear a short apology. It's remembered for later runs; `--fallback none` clears it.
 - A run without `--screener` removes a screener set up earlier and keeps outgoing calls. The script says so in its list before it does it, and reminds you to repoint any inbound route or Custom Destination that used the screener. The token and fallback stay saved, so `--screener` on a later run puts it back as it was.
-- `--nfs` shares the recordings folder read-only with the agent's host and prints the line for that host's `/etc/fstab`.
+- `--nfs` shares the recordings with the agent's host and prints the line for that host's `/etc/fstab`. It asks whether to share all recordings read-only, with this PBX levelling them, or only the agent's recordings read-write, with the agent levelling them and writing the result back. `--nfs-ro` and `--nfs-rw` choose without asking. [Recordings and levelling](recordings.md) compares the two.
 - `--dial-context` is the context outgoing calls go through. FreePBX uses `from-internal`; on plain Asterisk you have to give it.
 - `--check` changes nothing and reports what works: modules, HTTP, the users, the dialplan, recordings, and whether the agent's ports answer. Run it after an upgrade, or when calls stop working.
 - `--uninstall` removes its files and users again: outgoing calls and the screener both stop.
@@ -131,7 +131,7 @@ Recordings end up in `/var/spool/asterisk/monitor/phone-agent/`, named after the
 
 FreePBX's call history (Reports → CDR) won't show them as they are: it only plays files in `monitor/YYYY/MM/DD/` whose name has the date as its fourth dash-separated part, the way its own recordings are named. The version of this context in [`asterisk/extensions_custom.conf`](../asterisk/extensions_custom.conf) handles that: it sets `CDR(recordingfile)` to a name like `agent-out-0491570156-20261115-120313-<call id>.wav`, and when the recording finishes it symlinks the file into that day's folder. The incoming-call context below does the same with `agent-in-`. I noticed this only after recording a set of test calls I wanted to keep and finding no play buttons for them.
 
-The same context also records each side of the call on its own (`<id>-rx.wav`, `<id>-tx.wav`). On a real line one side is often much quieter: on a test call Piper came out about 6 dB louder than the receptionist. When the call ends, [`asterisk/agent-recording-finish`](../asterisk/agent-recording-finish) compresses and normalises each side with sox, mixes them back into `<id>.wav` (the untouched mix stays as `<id>-raw.wav`), and creates the call-history link. Copy it to `/usr/local/bin/` and make it executable; it needs `sox`, which FreePBX already has.
+The same context also records each side of the call on its own (`<id>-rx.wav`, `<id>-tx.wav`). On a real line one side is often much quieter: on a test call Piper came out about 6 dB louder than the receptionist. When the call ends, [`asterisk/agent-recording-finish`](../asterisk/agent-recording-finish) levels each side, mixes them back into `<id>.wav` (the untouched mix stays as `<id>-raw.wav`), and creates the call-history link. Copy it to `/usr/local/bin/` and make it executable. It levels with sox, which FreePBX already has, or with `aotl-level` if that is installed on the PBX, or leaves it to the agent. The agent levels its own copy with `aotl-level` in every case. [Recordings and levelling](recordings.md) has the details.
 
 ### Withholding the caller ID
 
@@ -293,6 +293,8 @@ The fallback goes to voicemail 101. I replaced its greeting with one recorded by
 
 The call page can play each call, offer it as a download with the credit, and put each side's audio into a [test sample](test-samples.md). For that the container needs to read FreePBX's recordings. FreePBX has no module that shares a folder (Filestore only sends backups out), so I run a plain NFS server next to it, read-only, open to the Docker host only.
 
+This section is the read-only way. Sharing only the agent's recordings read-write, so the agent can put its levelled version where FreePBX plays it, is in [Recordings and levelling](recordings.md#who-levels-and-what-is-shared), with what each way lets the agent's host do.
+
 On the PBX:
 
 ```bash
@@ -351,7 +353,7 @@ I don't use it. If the PBX is down when the container starts, Docker can't creat
 
 Updating modules (`fwconsole ma upgradeall`) or Debian packages leaves all of this alone. A major upgrade is usually a fresh install plus a FreePBX backup restore, and the backup brings back the dialplan in `extensions_custom.conf` and `globals_custom.conf`, the ARI and AMI users and the inbound routes. It doesn't bring back anything outside FreePBX itself. After a reinstall, redo:
 
-- `/usr/local/bin/agent-recording-finish` (copy it from `asterisk/` and make it executable). Without it calls are still recorded, but not levelled and not listed in call history.
+- `/usr/local/bin/agent-recording-finish` (copy it from `asterisk/` and make it executable) and `/etc/asterisk/ai-on-the-line-recording.conf` if you chose who levels. Without the script calls are still recorded, but not levelled on the PBX and not listed in call history.
 - The AudioSocket module, if the new Asterisk build doesn't load it.
 - The NFS server and the line in `/etc/exports` (section 12).
 - The test receptionist's six sound files (`custom/pa-test-1` to `pa-test-6`). Its dialplan is in `extensions_custom.conf` and comes back, but sound files copied in by hand aren't part of the backup unless you added them through System Recordings.

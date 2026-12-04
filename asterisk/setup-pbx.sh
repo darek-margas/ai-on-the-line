@@ -21,19 +21,24 @@
 #   (in the *_custom.conf files on FreePBX, the main .conf files otherwise);
 #   an ARI user and an AMI user called ai-on-the-line; the [phone-agent] and
 #   [phone-agent-hidden] dialplan contexts; /usr/local/bin/agent-recording-finish. On FreePBX also the HTTP/ARI
-#   settings and a firewall trust entry for the agent's host.
+#   settings and a firewall trust entry for the agent's host. With --nfs, one
+#   line in /etc/exports and /etc/asterisk/ai-on-the-line-recording.conf.
 # At the end it prints the lines for the agent's .env and saves them in
 # /root/ai-on-the-line.env (readable by root only). Running it again keeps the
 # passwords, so the agent's .env stays valid, and remembers the agent's host,
 # the token and the --fallback from the last run unless you give new ones.
 
 set -u
-VERSION=3
+VERSION=4
 # The three paths can be pointed elsewhere to try the script out (SETUP_ETC, ...).
 ETC=${SETUP_ETC:-/etc/asterisk}
 NAME=ai-on-the-line
 SAVED=${SETUP_SAVED:-/root/ai-on-the-line.env}
 FINISH=${SETUP_FINISH:-/usr/local/bin/agent-recording-finish}
+# Read by agent-recording-finish: who levels recordings, this PBX or the agent.
+F_REC=$ETC/$NAME-recording.conf
+EXPORTS=${SETUP_EXPORTS:-/etc/exports}
+MON=/var/spool/asterisk/monitor
 RAW=https://raw.githubusercontent.com/darek-margas/ai-on-the-line/main/asterisk
 
 AGENT_HOST="" AGENT_PORT=8090 SOCKET_PORT=9092 TOKEN="" SCREENER=0 DIAL_CONTEXT=""
@@ -56,7 +61,15 @@ Options:
                         e.g. ext-local,vmu101,1 for 101's voicemail. Remembered
                         for later runs; "--fallback none" clears it, and callers
                         then hear a short apology instead.
-  --nfs                 share the recordings folder read-only with the agent's host
+  --nfs                 share the recordings with the agent's host over NFS. Asks
+                        which of the two ways below; read-only when there is
+                        nobody to ask.
+  --nfs-ro              share all recordings read-only. This PBX levels the
+                        agent's recordings (sox, or aotl-level if installed
+                        here); the agent keeps its own levelled copy.
+  --nfs-rw              share only the agent's recordings, read-write. The
+                        agent levels them and writes the result back, so call
+                        history here plays the agent's version. sox isn't needed.
   --check               only check the setup
   --uninstall           remove everything this script added
   --dry-run             show what would change, change nothing
@@ -76,7 +89,9 @@ while [ $# -gt 0 ]; do
         --screener) SCREENER=1 ;;
         --token) TOKEN="$2"; shift ;;
         --fallback) FALLBACK="$2"; FALLBACK_GIVEN=1; shift ;;
-        --nfs) NFS=1 ;;
+        --nfs) NFS=ask ;;
+        --nfs-ro) NFS=ro ;;
+        --nfs-rw) NFS=rw ;;
         --check) MODE=check ;;
         --uninstall) MODE=uninstall ;;
         --dry-run) DRY=1 ;;
@@ -92,6 +107,28 @@ bad()  { printf '  \033[31mfail\033[0m  %s\n' "$*"; FAILURES=$((FAILURES + 1)); 
 step() { printf '\n%s\n' "$*"; }
 run()  { if [ "$DRY" = 1 ]; then echo "  would run: $*" >&2; return 1; else "$@"; fi; }  # dry: never "ok"
 WARNINGS=0 FAILURES=0 MANUAL=0
+
+if [ "$NFS" = ask ]; then
+    NFS=ro
+    if [ "$MODE" = install ] && [ -t 0 ]; then
+        cat <<EOF
+
+Recordings of the agent's calls: each side is recorded on its own, then levelled
+and mixed, because one side of a phone call is usually much quieter.
+
+  1) This PBX does it (sox, or aotl-level if you install it here).
+     All recordings are shared read-only: the agent can read them and change none.
+     The agent also levels its own copy for its call page and emails.
+  2) The agent does it and writes the result back.
+     Only $MON/phone-agent is shared, read-write: the agent's host can
+     change or delete the agent's recordings, and sees no others.
+     Call history here plays the agent's version. sox isn't needed.
+
+EOF
+        read -r -p "Choice [1]: " answer
+        [ "$answer" = 2 ] && NFS=rw
+    fi
+fi
 
 [ "$(id -u)" = 0 ] || { echo "Run this as root on the PBX." >&2; exit 1; }
 command -v asterisk >/dev/null || { echo "Asterisk isn't installed here." >&2; exit 1; }
@@ -235,10 +272,15 @@ check() {
     else warn "[phone-agent-hidden] not loaded: calls can't withhold the caller ID"; fi
     if ast "dialplan show ai-on-the-line-screen" | grep -q "Context"; then ok "screener destination [ai-on-the-line-screen] loaded"; fi
     [ -x "$FINISH" ] && ok "$FINISH installed" || warn "$FINISH missing: recordings won't be levelled or listed in call history"
-    command -v sox >/dev/null && ok "sox installed" || warn "sox missing: recordings won't be levelled (apt-get install sox)"
+    local level=pbx
+    [ -r "$F_REC" ] && grep -q '^LEVEL=agent' "$F_REC" && level=agent
+    if [ "$level" = agent ]; then ok "recordings are levelled by the agent and written back ($F_REC)"
+    elif [ -x /usr/local/bin/aotl-level ]; then ok "recordings are levelled here with aotl-level"
+    elif command -v sox >/dev/null; then ok "recordings are levelled here with sox"
+    else warn "sox missing: recordings won't be levelled here (apt-get install sox, or share them with --nfs-rw and let the agent do it)"; fi
 
     step "Recordings"
-    local mon=/var/spool/asterisk/monitor
+    local mon=$MON
     [ -d "$mon/phone-agent" ] && ok "$mon/phone-agent exists ($(ls "$mon/phone-agent" 2>/dev/null | grep -c '\.wav$') files)" || ok "$mon/phone-agent will be created by the first call"
     if command -v exportfs >/dev/null && exportfs -v 2>/dev/null | grep -q "$mon"; then
         ok "NFS export of $mon to $(exportfs -v | tr -s ' \t\n' ' ' | grep -oE "$mon [^ (]+" | head -1 | cut -d' ' -f2)"
@@ -263,7 +305,7 @@ if [ "$MODE" = uninstall ]; then
     remove_include "$INC_ARI" "$F_ARI"; remove_include "$INC_AMI" "$F_AMI"
     for f in "$F_EXT" "$F_TEST" "$F_ARI" "$F_AMI"; do [ -f "$f" ] && run rm -f "$f" && ok "removed $f"; done
     if [ "$FREEPBX" = 1 ]; then run fwconsole reload >/dev/null; else run asterisk -rx "core reload" >/dev/null; fi
-    echo; echo "Left in place: $FINISH, $SAVED, recordings, and any NFS export. The HTTP/ARI settings are unchanged."
+    echo; echo "Left in place: $FINISH, $F_REC, $SAVED, recordings, and any NFS export. The HTTP/ARI settings are unchanged."
     echo "If an inbound route or Custom Destination points at ai-on-the-line-screen,s,1, point it somewhere else: those calls now fail."
     exit 0
 fi
@@ -334,8 +376,13 @@ elif [ "$HAD_SCREENER" = 1 ]; then
 else
     plan "leave incoming calls alone (no --screener)"
 fi
-if [ "$NFS" = 1 ]; then plan "share /var/spool/asterisk/monitor read-only with $AGENT_IP over NFS"
-else plan "leave NFS as it is (no --nfs)"; fi
+if [ "$NFS" = ro ]; then
+    plan "share $MON read-only with $AGENT_IP over NFS; this PBX levels the agent's recordings"
+    grep -qF "$MON/phone-agent $AGENT_IP(rw," "$EXPORTS" 2>/dev/null && plan "REMOVE the read-write share of $MON/phone-agent set up earlier"
+elif [ "$NFS" = rw ]; then
+    plan "share $MON/phone-agent read-write with $AGENT_IP over NFS; the agent levels its recordings and writes them back"
+    grep -qF "$MON $AGENT_IP(ro," "$EXPORTS" 2>/dev/null && plan "REMOVE the read-only share of all of $MON set up earlier: the agent will see only its own recordings"
+else plan "leave NFS and who levels recordings as they are (no --nfs)"; fi
 plan "reload $([ "$FREEPBX" = 1 ] && echo "FreePBX (fwconsole reload)" || echo "ARI, AMI and the dialplan")"
 
 step "Modules"
@@ -502,8 +549,17 @@ SRC="$(dirname "$0")/agent-recording-finish"
 if [ -f "$SRC" ]; then run install -m 755 "$SRC" "$FINISH" && ok "installed $FINISH"
 elif command -v curl >/dev/null; then run curl -fsSL -o "$FINISH" "$RAW/agent-recording-finish" && run chmod 755 "$FINISH" && ok "downloaded $FINISH"
 else warn "couldn't install $FINISH: copy it from the repo's asterisk folder"; fi
-command -v sox >/dev/null && ok "sox installed" || warn "sox missing (apt-get install sox): recordings won't be levelled"
-run install -d -m 775 -o asterisk -g asterisk /var/spool/asterisk/monitor/phone-agent 2>/dev/null
+run install -d -m 775 -o asterisk -g asterisk $MON/phone-agent 2>/dev/null
+if [ "$NFS" = rw ] || [ "$NFS" = ro ]; then
+    level=$([ "$NFS" = rw ] && echo agent || echo pbx)
+    if [ "$DRY" = 1 ]; then echo "  would write $F_REC: LEVEL=$level"
+    else printf '# Written by setup-pbx.sh. Who levels recordings of agent calls: pbx (this server) or agent.\nLEVEL=%s\n' "$level" > "$F_REC" \
+        && ok "recordings will be levelled by $([ "$level" = agent ] && echo "the agent" || echo "this PBX") ($F_REC)"; fi
+fi
+if [ -r "$F_REC" ] && grep -q '^LEVEL=agent' "$F_REC"; then :
+elif [ -x /usr/local/bin/aotl-level ]; then ok "aotl-level installed: used in place of sox"
+elif command -v sox >/dev/null; then ok "sox installed"
+else warn "sox missing (apt-get install sox): recordings won't be levelled here"; fi
 
 if [ "$FREEPBX" = 1 ] && fwconsole firewall list trusted >/dev/null 2>&1; then
     step "FreePBX firewall"
@@ -511,14 +567,23 @@ if [ "$FREEPBX" = 1 ] && fwconsole firewall list trusted >/dev/null 2>&1; then
     else run fwconsole firewall trust "$AGENT_IP" >/dev/null && ok "trusted $AGENT_IP (ARI, AMI and NFS from the agent's host)"; fi
 fi
 
-if [ "$NFS" = 1 ]; then
+if [ "$NFS" = ro ] || [ "$NFS" = rw ]; then
     step "Sharing recordings over NFS"
     command -v exportfs >/dev/null || run apt-get install -y nfs-kernel-server >/dev/null
     uid=$(id -u asterisk) gid=$(id -g asterisk)
-    line="/var/spool/asterisk/monitor $AGENT_IP(ro,all_squash,anonuid=$uid,anongid=$gid,no_subtree_check,sync)"
-    if grep -qF "$line" /etc/exports 2>/dev/null; then ok "already exported to $AGENT_IP"
-    elif [ "$DRY" = 1 ]; then echo "  would add to /etc/exports: $line"
-    else echo "$line" >> /etc/exports && exportfs -ra && ok "exported read-only to $AGENT_IP"; fi
+    opts="all_squash,anonuid=$uid,anongid=$gid,no_subtree_check,sync"
+    # One or the other, never both: a share inside another share of the same
+    # disk takes the outer one's options on NFSv4, so read-write would not hold.
+    if [ "$NFS" = rw ]; then line="$MON/phone-agent $AGENT_IP(rw,$opts)" other="$MON $AGENT_IP(ro,"
+    else line="$MON $AGENT_IP(ro,$opts)" other="$MON/phone-agent $AGENT_IP(rw,"; fi
+    if grep -qF "$other" "$EXPORTS" 2>/dev/null; then
+        if [ "$DRY" = 1 ]; then echo "  would remove from $EXPORTS: $(grep -F "$other" "$EXPORTS")"
+        else cp -p "$EXPORTS" "$EXPORTS.$NAME.bak" && grep -vF "$other" "$EXPORTS.$NAME.bak" > "$EXPORTS"
+            ok "removed the other share from $EXPORTS (copy of the file before: $EXPORTS.$NAME.bak)"; fi
+    fi
+    if grep -qF "$line" "$EXPORTS" 2>/dev/null; then [ "$DRY" = 1 ] || exportfs -ra; ok "already exported to $AGENT_IP"
+    elif [ "$DRY" = 1 ]; then echo "  would add to $EXPORTS: $line"
+    else echo "$line" >> "$EXPORTS" && exportfs -ra && ok "exported $([ "$NFS" = rw ] && echo "$MON/phone-agent read-write" || echo "$MON read-only") to $AGENT_IP"; fi
 fi
 
 step "Reloading"
@@ -546,7 +611,7 @@ DIAL_ENDPOINT=Local/{number}@$DIAL_CONTEXT/n
 DIAL_HIDE_NUMBER_ENDPOINT=Local/{number}@phone-agent-hidden/n
 AUDIOSOCKET_ADVERTISE=$AGENT_HOST:$SOCKET_PORT
 AUDIO_RATE=16000
-$([ "$NFS" = 1 ] && echo "RECORDINGS_DIR=/recordings")
+$([ "$NFS" != 0 ] && echo "RECORDINGS_DIR=/recordings")
 # --- used by setup-pbx.sh ---
 AGENT_HOST=$AGENT_HOST
 DIAL_CONTEXT=$DIAL_CONTEXT
@@ -567,12 +632,19 @@ if [ "$DRY" = 0 ]; then
     echo "For the agent's .env (also saved in $SAVED):"
     echo
     sed -n '/^ARI_URL/,/^# ---/p' "$SAVED" | grep -v '^# ---' | grep -v '^$'
-    if [ "$NFS" = 1 ]; then
+    if [ "$NFS" = ro ]; then
         echo
         echo "On the agent's host, mount the recordings and add the volume to docker-compose.yml:"
-        echo "  echo '$PBX_ADDR:/var/spool/asterisk/monitor /mnt/freepbx-monitor nfs ro,soft,timeo=50,retrans=2,_netdev,nofail,x-systemd.automount 0 0' >> /etc/fstab"
+        echo "  echo '$PBX_ADDR:$MON /mnt/freepbx-monitor nfs ro,soft,timeo=50,retrans=2,_netdev,nofail,x-systemd.automount 0 0' >> /etc/fstab"
         echo "  mkdir -p /mnt/freepbx-monitor && systemctl daemon-reload"
         echo "  volumes: - /mnt/freepbx-monitor:/recordings:ro"
+    elif [ "$NFS" = rw ]; then
+        echo
+        echo "On the agent's host, mount the agent's recordings read-write and add the volume to docker-compose.yml."
+        echo "If /mnt/freepbx-monitor is mounted from an earlier read-only setup, take that line out of /etc/fstab and unmount it first."
+        echo "  echo '$PBX_ADDR:$MON/phone-agent /mnt/freepbx-monitor/phone-agent nfs rw,soft,timeo=50,retrans=2,_netdev,nofail,x-systemd.automount 0 0' >> /etc/fstab"
+        echo "  mkdir -p /mnt/freepbx-monitor/phone-agent && systemctl daemon-reload"
+        echo "  volumes: - /mnt/freepbx-monitor:/recordings"
     fi
     [ "$SCREENER" = 1 ] && [ "$FREEPBX" = 1 ] && echo && echo "Screener: dial 7990 to try it. To route callers to it, add Admin > Custom Destinations > ai-on-the-line-screen,s,1."
     [ "$SCREENER" = 1 ] && echo "When the agent can't answer, callers $([ -n "$FALLBACK" ] && echo "go to $FALLBACK" || echo "hear a short apology (no --fallback)")."

@@ -19,6 +19,7 @@ from .db import Database
 from .dialog import Brief, Dialog
 from .dialing import dial_string, hides_number, is_extension, normalize_number, number_identity
 from .inbound import PROFILES
+from .level import level_recording
 from .notify import email_call, wants_email
 from .session import (BEAR_WITH_ME, FILLERS, RECORDING_NOTICE, CallSession, opening_lines, split_sentences,
                       unavailable_line)
@@ -639,12 +640,17 @@ class CallManager:
             await self.ari.hangup(call.channel_id)
 
     def _email(self, call: CallState) -> None:
-        """Email the finished call's report, in the background (EMAIL_TO)."""
-        if not wants_email(self.cfg, call.brief.direction):
-            return
-        task = asyncio.create_task(email_call(self.cfg, call.to_row(), f"{self.cfg.public_url}/calls/{call.id}"))
+        """After a call that connected, in the background: level its recording,
+        then email the report (EMAIL_TO) with the levelled file."""
+        task = asyncio.create_task(self._after_call(call.to_row(), call.brief.direction))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _after_call(self, row: dict, direction: str) -> None:
+        if self.cfg.recordings_dir and row.get("recording"):
+            await level_recording(self.cfg, row["id"], row["recording"])
+        if wants_email(self.cfg, direction):
+            await email_call(self.cfg, row, f"{self.cfg.public_url}/calls/{row['id']}")
 
     def _too_late(self, call: CallState) -> bool:
         """Outside calling hours: the call fails instead of dialling."""

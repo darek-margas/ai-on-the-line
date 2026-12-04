@@ -117,7 +117,7 @@ def _zip(files: dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
-def call_sample(call: dict, owner: str, recordings_dir: str = "") -> bytes:
+def call_sample(call: dict, owner: str, recordings_dir: str = "", levelled: str = "") -> bytes:
     """A zip for a call from the call database."""
     names = owner_names(owner)
     inbound = (call.get("brief") or {}).get("direction") == "inbound"
@@ -138,7 +138,8 @@ def call_sample(call: dict, owner: str, recordings_dir: str = "") -> bytes:
         base = os.path.join(recordings_dir, call["recording"])[: -len(".wav")]
         # MixMonitor runs on the line's channel: r() is what came from the other
         # side, t() what we sent to it.
-        for name, path in (("other.wav", base + "-rx.wav"), ("agent.wav", base + "-tx.wav"), ("call.wav", base + ".wav")):
+        mixed = levelled if levelled and os.path.isfile(levelled) else base + ".wav"
+        for name, path in (("other.wav", base + "-rx.wav"), ("agent.wav", base + "-tx.wav"), ("call.wav", mixed)):
             if os.path.isfile(path):
                 with open(path, "rb") as f:
                     files[name] = f.read()

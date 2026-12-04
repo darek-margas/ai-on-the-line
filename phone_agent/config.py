@@ -129,6 +129,10 @@ class Config:
     email_from: str = ""
     email_calls: str = "inbound"  # "inbound" or "all"
     email_max_mb: float = 15.0  # bigger recordings are linked, not attached
+    # The program that levels a call's recording (level.py); "off" to leave it to the PBX.
+    leveller: str = "aotl-level"
+    # Our own levelled copies (kept when the recordings mount is read-only): days to keep, 0 = for good.
+    levelled_keep_days: int = 0
     public_url: str = ""
 
     @classmethod
@@ -189,6 +193,8 @@ class Config:
             email_from=_env("EMAIL_FROM", "").strip(),
             email_calls=_email_calls(),
             email_max_mb=float(_env("EMAIL_MAX_MB", "15")),
+            leveller=_env("LEVELLER", "aotl-level").strip(),
+            levelled_keep_days=int(_env("LEVELLED_KEEP_DAYS", "0")),
             public_url=_env("PUBLIC_URL", f"http://localhost:{_env('HTTP_PORT', '8090')}").rstrip("/"),
             **_approval(),
         )

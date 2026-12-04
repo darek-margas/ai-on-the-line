@@ -6,14 +6,26 @@
 #
 # MixMonitor writes the mixed call plus each side on its own (<id>-rx.wav,
 # <id>-tx.wav). On a phone call one side is often much quieter than the
-# other, so each side is compressed and normalised before the two are
-# mixed again into <id>.wav. The unlevelled mix is kept as <id>-raw.wav.
-# Then the result is linked into FreePBX's dated folder, so the call shows
-# a play button in Reports > CDR.
+# other, so each side is levelled before the two are mixed again into
+# <id>.wav. The unlevelled mix is kept as <id>-raw.wav. Then the result is
+# linked into FreePBX's dated folder, so the call shows a play button in
+# Reports > CDR.
+#
+# Who levels is set in /etc/asterisk/ai-on-the-line-recording.conf, written
+# by setup-pbx.sh:
+#   LEVEL=pbx    here: with aotl-level if it is installed in /usr/local/bin
+#                (cc -std=c11 -O2 -o aotl-level aotl-level.c -lm, from the
+#                repo's leveller folder), otherwise with sox. The default.
+#   LEVEL=agent  not here. The agent has the folder mounted read-write, does
+#                it with aotl-level and replaces <id>.wav itself.
 set -u
 id="$1"; dayfolder="$2"; name="$3"
 d=/var/spool/asterisk/monitor/phone-agent
 cd "$d" || exit 0
+
+LEVEL=pbx
+conf=/etc/asterisk/ai-on-the-line-recording.conf
+[ -r "$conf" ] && . "$conf"
 
 level() {
     # Leave headroom (Piper and some lines peak at full scale), cut rumble, even
@@ -22,12 +34,21 @@ level() {
     sox "$1" "$2" gain -3 highpass 120 compand 0.02,0.25 6:-70,-60,-20 -8 -90 0.1 gain -n -3
 }
 
-if [ -s "$id-rx.wav" ] && [ -s "$id-tx.wav" ] \
-    && level "$id-rx.wav" "$id-rx.lvl.wav" && level "$id-tx.wav" "$id-tx.lvl.wav" \
-    && sox -m "$id-rx.lvl.wav" "$id-tx.lvl.wav" "$id.mix.wav" gain -n -1; then
-    mv -f "$id.wav" "$id-raw.wav" && mv -f "$id.mix.wav" "$id.wav"
+mixed() {
+    if [ -x /usr/local/bin/aotl-level ]; then
+        /usr/local/bin/aotl-level -o "$id.mix.wav" "$id-rx.wav" "$id-tx.wav" >/dev/null
+    else
+        level "$id-rx.wav" "$id-rx.lvl.wav" && level "$id-tx.wav" "$id-tx.lvl.wav" \
+            && sox -m "$id-rx.lvl.wav" "$id-tx.lvl.wav" "$id.mix.wav" gain -n -1
+    fi
+}
+
+if [ "$LEVEL" != agent ]; then
+    if [ -s "$id-rx.wav" ] && [ -s "$id-tx.wav" ] && mixed; then
+        mv -f "$id.wav" "$id-raw.wav" && mv -f "$id.mix.wav" "$id.wav"
+    fi
+    rm -f "$id-rx.lvl.wav" "$id-tx.lvl.wav" "$id.mix.wav" "$id.mix.wav.part"
 fi
-rm -f "$id-rx.lvl.wav" "$id-tx.lvl.wav" "$id.mix.wav"
 chown asterisk:asterisk "$d/$id"*.wav 2>/dev/null
 
 mkdir -p "$dayfolder" && ln -sf "$d/$id.wav" "$dayfolder/$name"

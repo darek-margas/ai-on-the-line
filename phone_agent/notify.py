@@ -14,10 +14,12 @@ from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 from .config import Config
+from .level import recording_file
 
 log = logging.getLogger(__name__)
 
-# The PBX finishes the recording after hang-up (levelling with sox, then a move),
+# The PBX finishes the recording after hang-up (levelling with sox, then a move;
+# by then our own levelling in level.py has run, if it is set up),
 # so wait for the file to appear and stop growing.
 RECORDING_WAIT_SECONDS = 90
 RECORDING_SETTLE_SECONDS = 3
@@ -112,7 +114,7 @@ async def email_call(cfg: Config, row: dict, page: str) -> None:
         recording = None
         note = "No recording."
         if cfg.recordings_dir and row.get("recording"):
-            path = os.path.join(cfg.recordings_dir, row["recording"])
+            path = recording_file(cfg, row["recording"])
             if await wait_for_recording(path):
                 size = os.path.getsize(path)
                 if size <= cfg.email_max_mb * 1024 * 1024:

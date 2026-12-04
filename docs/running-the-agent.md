@@ -139,7 +139,9 @@ The buttons on these pages (approve, reject, delete, the approved-numbers list) 
 - **`/calls/<id>`**, one call: the goal, the answers or message, notes and the full transcript. While a call is live, the page refreshes and the transcript grows. A call waiting for approval shows its brief and, when you're signed in with the approval token, Approve and Reject. A call that has ended has a Delete call button at the bottom, which asks first and removes the call from the list for good: transcript, answers and notes. The PBX's own recording isn't touched. With `APPROVAL_TOKEN` set, only that token sees the button.
 - **`/test`**, a form for trying the agent without Claude: a number or extension, an opening line and one question per line. Extensions can be called any time; outside numbers only within calling hours. Signed in with the approval token, calls from the form count as approved.
 
-With the PBX recordings mounted (`RECORDINGS_DIR`), a call page has a player and one Download line under it:
+With the PBX recordings mounted (`RECORDINGS_DIR`), the agent levels each call's two sides when it ends and mixes them again, so neither voice is much louder than the other. [Recordings and levelling](recordings.md) says how, where the result is kept, and the settings (`LEVELLER`, `LEVELLED_KEEP_DAYS`).
+
+A call page then has a player and one Download line under it:
 
 - **recording with credit**: the call as a WAV, with "Made with AI on the Line" in its metadata and, unless `EXPORT_SPOKEN_CREDIT=false`, a short spoken credit at the start. The stored recording isn't changed. The line under it is the credit to paste if you publish the recording.
 - **test sample, transcript only**: the redacted transcript with timings, no audio. This is the one to share, after reading it.
@@ -151,7 +153,7 @@ Without the recordings there's no player, and the only download is a test sample
 
 A screened call is easy to miss until you open the call list. With `SMTP_HOST` and `EMAIL_TO` set in `.env`, the agent emails a report when a call ends. The subject says who called and why ("Call from Sam (Riverside Nursery): returning a call about trees"). The body has the call page link, answers, notes and the full transcript.
 
-With `RECORDINGS_DIR` set, the recording is attached as a WAV once the PBX has finished it, which can take a minute after the call ends. It's about 1 MB a minute, and recordings over `EMAIL_MAX_MB` (default 15) get a note to play them on the call page instead.
+With `RECORDINGS_DIR` set, the recording is attached as a WAV once it has been levelled, which can take a minute after the call ends. It's about 1 MB a minute, and recordings over `EMAIL_MAX_MB` (default 15) get a note to play them on the call page instead.
 
 `EMAIL_CALLS=inbound` (the default) covers calls the agent answered. `all` adds outbound call reports. Mail goes out as plain SMTP with no login (`SMTP_PORT`, default 25), meant for a relay on your network. `EMAIL_FROM` defaults to `EMAIL_TO`. A mail failure is logged and never affects the call.
 

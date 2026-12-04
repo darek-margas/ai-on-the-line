@@ -163,7 +163,7 @@ Which numbers it may dial is a setting. The default is Australian mobiles, landl
 
 To help with turn-taking, the call page exports a [test sample](docs/test-samples.md): a redacted transcript with timings, with or without each side's audio. Only the transcript-only version is for sharing; the audio has real voices on it. The same tool works on any FreePBX recording.
 
-The full setup is in two guides: [running the agent](docs/running-the-agent.md) (image, settings, speech, ports, the web pages and downloads, updates) and [the Asterisk side](docs/asterisk-freepbx.md). The short version:
+The full setup is in two guides: [running the agent](docs/running-the-agent.md) (image, settings, speech, ports, the web pages and downloads, updates) and [the Asterisk side](docs/asterisk-freepbx.md). [Recordings and levelling](docs/recordings.md) covers how each call's two sides are levelled and what is shared between the PBX and the agent. The short version:
 
 1. On the PBX, run [`asterisk/setup-pbx.sh`](asterisk/setup-pbx.sh) `--agent-host <docker-host>`. It creates the ARI and AMI users and the dialplan, works on FreePBX and plain Asterisk, and prints the lines for the agent's `.env`. `--check` tells you later what's broken. The [FreePBX guide](docs/asterisk-freepbx.md#the-quick-way-setup-pbxsh) has the options, and the same steps by hand.
 2. Copy `.env.example` to `.env`, paste in the lines from step 1, point it at Whisper and Piper, and set `API_TOKEN`. Create the data folder for the container's user (`mkdir data && sudo chown 10001 data`), then run `docker compose up -d`. The image is built by CI as `ghcr.io/darek-margas/ai-on-the-line`.
