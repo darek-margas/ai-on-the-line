@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from . import audiosocket as ass
 from .ami import Ami
-from .ari import Ari
+from .ari import Ari, AriEvents, Dialled
 from .config import Config
 from .db import Database
 from .dialog import Brief, Dialog
@@ -31,11 +31,57 @@ SLOW_SAVE_SECONDS = 0.02  # one audio frame
 FINAL_STATUSES = {"finished", "not_answered", "failed", "cancelled"}
 
 
-def how_it_ended(seconds: float, ring_timeout: int) -> str:
-    """A note for a call that never connected. The PBX only tells us that the
-    channel went away, not why, so this says what the timing shows and no more:
-    a phone that rings until we give up is different from a call the other
-    side ends early."""
+# Hang-up causes (Q.850 numbers, as Asterisk reports them) in plain words.
+HANGUP_CAUSES = {
+    1: "the number is not in service",
+    3: "the network has no route to that number",
+    17: "the line was busy",
+    18: "it rang and nobody answered",
+    19: "it rang and nobody answered",
+    20: "the phone is switched off or out of coverage",
+    21: "the call was rejected",
+    22: "the number has changed",
+    27: "the destination is out of order",
+    28: "the number is not valid or not complete",
+    34: "the network could not carry the call (congestion)",
+    38: "the network is out of order",
+    41: "the network failed for the moment",
+    42: "the network could not carry the call (congestion)",
+    44: "the network could not carry the call (congestion)",
+    58: "the network could not carry the call",
+    127: "their network ended the call without giving a reason",
+}
+DIAL_STATUSES = {
+    "BUSY": "the line was busy",
+    "NOANSWER": "it rang and nobody answered",
+    "CONGESTION": "the network could not carry the call (congestion)",
+    "CHANUNAVAIL": "the line or number could not be reached",
+}
+
+
+def how_it_ended(seconds: float, ring_timeout: int, dialled: Dialled | None = None) -> str:
+    """A note for a call that never connected.
+
+    With the PBX's events (dialled) it gives the reason the PBX or the network
+    gave. Without them it says what the timing shows and no more: a phone that
+    rings until we give up is different from a call the other side ends early."""
+    if dialled is not None and dialled.seen:
+        cause, status = dialled.cause, dialled.status
+        reported = ", ".join(part for part in (
+            f"dial status {status}" if status else "",
+            f"hang-up cause {cause[0]} ({cause[1] or 'no text'})" if cause else "",
+        ) if part)
+        reason = (HANGUP_CAUSES.get(cause[0]) if cause else None) or DIAL_STATUSES.get(status)
+        if seconds >= ring_timeout and (not reason or "nobody answered" in reason):
+            reason = None  # we gave up: the plain sentence below says it better
+        before = (" Their phone was ringing before that." if dialled.rang else
+                  " Audio came back before that: a ring tone or an announcement from their side."
+                  if dialled.early_audio else "")
+        if reason:
+            return (f"Not connected: {reason}, {round(seconds)} seconds after dialling.{before}"
+                    + (f" The PBX reported {reported}." if reported else ""))
+        if reported:
+            return how_it_ended(seconds, ring_timeout) + f" The PBX reported {reported}."
     if seconds >= ring_timeout:
         return f"Rang for {ring_timeout} seconds with no answer."
     return (f"Not connected: the call was ended from their side after {round(seconds)} seconds, before the "
@@ -163,6 +209,7 @@ class CallManager:
         self.inbound_dialog = inbound_dialog or dialog  # INBOUND_DIALOG_LLM, if set
         self.ari = ari
         self.ami = Ami(cfg.ami_url, cfg.ami_user, cfg.ami_password) if cfg.ami_url else None
+        self.events: AriEvents | None = None  # the PBX's event stream, when the server has started one
         self.calls: dict[str, CallState] = {}
         self._slots = asyncio.Semaphore(cfg.max_concurrent_calls)
         self._tasks: set[asyncio.Task] = set()
@@ -555,6 +602,7 @@ class CallManager:
         if hide:
             log.info("call %s: dialling with our caller ID withheld", call.id)
         dialled_at = time.monotonic()
+        dialled = self.events.watch(call.channel_id) if self.events else None
         try:
             await self.ari.originate(
                 endpoint.format(number=number),
@@ -575,6 +623,9 @@ class CallManager:
             # line and the call until the conversation ends.
             log.warning("call %s: ARI failed after the call connected; carrying on", call.id, exc_info=True)
             answered = True
+        finally:
+            if self.events:
+                self.events.done(call.channel_id)
         if answered:
             await call.conversation_over.wait()
         else:
@@ -582,7 +633,9 @@ class CallManager:
             call.status = "cancelled" if call.cancel_requested else "not_answered"
             call.set_outcome("not_answered")
             if not call.cancel_requested:
-                call.notes.append(how_it_ended(time.monotonic() - dialled_at, self.cfg.ring_timeout_seconds))
+                note = how_it_ended(time.monotonic() - dialled_at, self.cfg.ring_timeout_seconds, dialled)
+                log.info("call %s: %s", call.id, note)
+                call.notes.append(note)
             await self.ari.hangup(call.channel_id)
 
     def _email(self, call: CallState) -> None:

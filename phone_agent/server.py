@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
-from .ari import Ari
+from .ari import Ari, AriEvents
 from .auth import TokenAuth
 from .calls import FINAL_STATUSES, CallManager
 from .config import Config
@@ -823,6 +823,9 @@ async def main() -> None:
     log.info("in-call model: %s, incoming calls: %s", cfg.dialog_llm, cfg.inbound_dialog_llm or cfg.dialog_llm)
     ari = Ari(cfg.ari_url, cfg.ari_user, cfg.ari_password)
     manager = CallManager(cfg, db, speech, dialog, ari, inbound_dialog)
+    # Why a call didn't connect: busy, not in service, refused by the network.
+    manager.events = AriEvents(cfg.ari_url, cfg.ari_user, cfg.ari_password)
+    pbx_events = asyncio.create_task(manager.events.run())  # noqa: F841
     mcp = build_app(cfg, manager, db, speech, dialog, ari, inbound_dialog)
     log.info("call approval: %s", cfg.call_approval)
     global APPROVALS

@@ -63,7 +63,11 @@ Check from the Docker host:
 curl -u phoneagent:<password> http://pbx.lan:8088/ari/asterisk/info
 ```
 
-You should get JSON with the Asterisk version. In `.env`:
+You should get JSON with the Asterisk version.
+
+The agent also keeps a websocket open to `/ari/events` on the same port, with the same user. That is where it learns why a call didn't connect: busy, not in service, refused by the network. It asks for the events of every channel on the PBX, because its calls go through the dialplan, and uses only those of the call it is dialling. If the websocket can't connect, calls work as before and the note on a failed call is based on timing alone; the log says `PBX event stream down`.
+
+In `.env`:
 
 ```
 ARI_URL=http://pbx.lan:8088/ari

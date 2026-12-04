@@ -162,7 +162,7 @@ With `RECORDINGS_DIR` set, the recording is attached as a WAV once the PBX has f
 | Status | What happened |
 | --- | --- |
 | `finished` | Someone, or something, was on the line. The outcome says how it went: `completed`, `declined`, `hung_up`, `time_limit`, `technical_failure` and so on. |
-| `not_answered` | It rang out, was busy or the network refused it. A note on the call says how long it took and whether the ring time ran out. |
+| `not_answered` | It rang out, was busy or the network refused it. A note on the call gives the reason the PBX reported (busy, not in service, rejected, congestion) with its dial status and hang-up cause, or, when the PBX's event stream wasn't connected, how long it took and whether the ring time ran out. |
 | `failed` | It never got as far as a conversation, or broke: outside calling hours when it was due, the model unavailable before dialling, a PBX error, the container restarted mid-call. The call's error says which. |
 | `cancelled` | Nobody was reached and that was intended: you rejected it, nobody approved it in time (`expired`), or you stopped it with `hang_up` or the page before anyone answered. |
 
