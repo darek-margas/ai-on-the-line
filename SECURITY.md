@@ -41,3 +41,5 @@ Without `APPROVAL_TOKEN`, approval falls back to your MCP client: **don't auto-a
 - The image is built from a base image pinned by digest with GitHub Actions pinned by commit; Dependabot proposes the updates. Python packages are version ranges, not hashes.
 - The ARI and AMI users the agent uses can control any channel on the PBX. Give them their own passwords, and in `manager_custom.conf` `permit` only the agent's address.
 - Recordings and transcripts hold other people's voices and words. The [test-sample export](docs/test-samples.md) redacts numbers, emails and names and can replace every voice, but read a sample before you share it.
+
+Weaknesses that are known and not fixed yet are listed in [known problems](docs/known-problems.md).

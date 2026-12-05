@@ -57,3 +57,10 @@ def test_sign_out_clears_the_cookie():
 def test_login_never_redirects_off_site():
     r = client().post("/login?next=//evil.example/x", data={"token": TOKEN})
     assert r.headers["location"] == "/"
+
+
+def test_login_refuses_a_body_far_larger_than_a_token():
+    c = client()
+    big = c.post("/login", data={"token": "x" * 20000})
+    assert big.status_code == 413 and COOKIE not in big.cookies
+    assert c.post("/login", data={"token": TOKEN}).status_code == 303  # an ordinary sign-in still works
