@@ -1513,6 +1513,8 @@ class CallSession:
             # On hold, or in the conference with the owner: what the callee says
             # is written down by the handover and answers nothing. In the
             # conference their speech stops ours, as the owner's does.
+            if self.owner_leg is not None and not self.owner_leg.listening:
+                return  # told to leave the two of them to it: the audio crosses, nothing is kept
             for event, utterance in self.segmenter.push(pcm):
                 if event == "start":
                     self._speech_began = time.time() - self.segmenter.start_frames * ass.FRAME_MS / 1000

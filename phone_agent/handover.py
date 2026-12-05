@@ -39,13 +39,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 HANGUP = object()
+JOINING = object()  # the briefing ended with the owner joining
 MAX_ATTEMPTS = 2  # times one call may ring the owner
 BRIEFING_QUIET_SECONDS = 20  # the owner answered and says nothing: ask once more, then give up
 BRIEFING_MAX_SECONDS = 120  # the callee is on hold all this time
 RELAY_MAX_FRAMES = 10  # 200 ms: audio waiting to cross to the other line; older is dropped
 OWNER_END_OF_SPEECH_MS = 700
 ADDRESSED_END_OF_SPEECH_MS = 450  # not used by the segmenter yet; see docs/handover.md
-ECHO_SECONDS = 2.5  # a line on the owner's side this soon after the same words elsewhere is their speaker
+ECHO_SECONDS = 2.5  # a line on the owner's side this close to the same words on the callee's is their speaker
+ECHO_SETTLE_SECONDS = 1.0  # wait this long at most for the callee's side of an overlap to finish, before acting
+STALE_SECONDS = 15  # a request that waited this long behind slow speech or model calls is written down, not acted on
 NAME_WORDS = 3  # the name counts within this many words of the start or end of what was said
 
 # What the model is told when the call goes back to it. {owner} is filled in.
@@ -100,15 +103,36 @@ QUIET = re.compile(r"\b(stay|be|keep) quiet\b|\bstop talking\b|\bquiet,? please\
 MYSELF = re.compile(r"\b(let|i'?ll|i will|i have to|i need to|i'?m going to|i gotta)\b[^.?!]{0,30}\b(leave|drop off|go)\b", re.I)
 
 
+NEGATION = re.compile(r"\b(don'?t|do not|not|never|no need|won'?t|wouldn'?t|shouldn'?t|can'?t|cannot|stop)\b", re.I)
+NEGATION_REACH = 30  # characters before a stock phrase in which a "don't" turns it round
+
+
+def plain(text: str) -> str:
+    return (text or "").replace("\u2019", "'")  # Whisper writes don\u2019t as often as don't
+
+
+def stock_phrase(pattern: re.Pattern, text: str) -> bool:
+    """The phrase is there and nothing just before it negates it. "Don't put me
+    through" is not "put me through": anything negated goes to the model."""
+    found = False
+    for match in pattern.finditer(text):
+        if NEGATION.search(text[max(0, match.start() - NEGATION_REACH):match.start()]):
+            return False
+        found = True
+    return found
+
+
 def command(text: str, names: tuple[str, ...]) -> str | None:
     """Commands handled here, before any model: "leave" (the agent stops
     listening) and "quiet". Only when the agent was addressed by name. "Let me
-    drop off" is the owner leaving, the opposite, and is left to the model."""
+    drop off" is the owner leaving, the opposite, and is left to the model, as
+    is anything negated ("don't leave the call")."""
+    text = plain(text)
     if not addressed(text, names):
         return None
-    if LEAVE.search(text) and not MYSELF.search(text):
+    if stock_phrase(LEAVE, text) and not MYSELF.search(text):
         return "leave"
-    if QUIET.search(text):
+    if stock_phrase(QUIET, text):
         return "quiet"
     return None
 
@@ -118,18 +142,26 @@ HARDER = re.compile(r"\btry harder\b|\b(you )?(carry|keep) on( yourself)?\b|\bke
 
 
 def quick_decision(text: str) -> str | None:
-    """The owner's answer when it is one of the stock phrases; anything else goes to the model."""
-    if JOIN.search(text):
-        return "join"
-    if HARDER.search(text):
-        return "try_harder"
-    return None
+    """The owner's answer when it is one of the stock phrases and nothing else:
+    not negated, and not both at once. Anything else goes to the model. Joining
+    puts the owner's voice in front of the callee, so a doubt is not a yes."""
+    text = plain(text)
+    join, harder = stock_phrase(JOIN, text), stock_phrase(HARDER, text)
+    if join == harder or NEGATION.search(JOIN.sub("", HARDER.sub("", text))):
+        return None
+    return "join" if join else "try_harder"
 
 
 def same_words(a: str, b: str, share: float = 0.7) -> bool:
     """Most of a's words are in b: the owner's phone picking up the other line from its speaker."""
     words, other = spoken_words(a), set(spoken_words(b))
     return len(words) >= 3 and sum(w in other for w in words) / len(words) >= share
+
+
+def stale(began: float, pcm: bytes, rate: int, now: float | None = None) -> bool:
+    """Was this said too long ago to act on? Counted from when the speaker finished."""
+    ended = began + len(pcm) / (rate * 2)
+    return (now or time.time()) - ended > STALE_SECONDS
 
 
 def mix(a: bytes, b: bytes | None) -> bytes:
@@ -196,7 +228,9 @@ class OwnerLeg:
         self.from_callee = Relay(self.frame_bytes)  # the callee's voice, for the owner
         self.to_callee = Relay(self.frame_bytes)  # the owner's voice, for the callee
         self.joined = False  # in the conference: audio crosses both ways
+        self.listening = True  # False once told to leave: audio still crosses, nothing is segmented or kept
         self.gone = False
+        self._ended = False
         self._drained = asyncio.Event()
         self._drained.set()
         self._in_rate: int | None = None
@@ -218,7 +252,19 @@ class OwnerLeg:
         except TimeoutError:
             pass
 
+    def _end(self) -> None:
+        """The line is gone, whichever direction noticed first. Once."""
+        if self._ended:
+            return
+        self._ended = True
+        self.gone = True
+        self.joined = False
+        self.to_callee.clear()
+        self.heard.put_nowait(("owner", HANGUP, time.time()))
+
     def _feed(self, pcm: bytes) -> None:
+        if not self.listening:
+            return
         for event, utterance in self.segmenter.push(pcm):
             if event == "start":
                 self._began = time.time() - self.segmenter.start_frames * ass.FRAME_MS / 1000
@@ -248,9 +294,7 @@ class OwnerLeg:
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
-            self.gone = True
-            self.to_callee.clear()
-            self.heard.put_nowait(("owner", HANGUP, time.time()))
+            self._end()
 
     async def _send_loop(self) -> None:
         next_at = time.monotonic()
@@ -278,11 +322,17 @@ class OwnerLeg:
                     await asyncio.sleep(delay)
                 else:
                     next_at = time.monotonic()
-        except (ConnectionError, asyncio.CancelledError):
+        except asyncio.CancelledError:
             pass
+        except (ConnectionError, OSError):
+            # We can't send to the owner any more. The read side may stay open for
+            # a while: don't leave a conference where only one of them is heard.
+            log.info("the owner's line stopped taking audio; ending that leg")
+            self._end()
 
     async def close(self) -> None:
         self.joined = False
+        self._ended = True  # closing it ourselves is not the owner hanging up
         for task in self._tasks:
             task.cancel()
         try:
@@ -309,7 +359,7 @@ class Handover:
         self.split = split_sentences
         self.leg: OwnerLeg | None = None
         self.left = False  # the owner told the agent to leave: it only carries audio
-        self._last_callee: tuple[str, float] = ("", 0.0)
+        self._callee_lines: deque[tuple[str, float, float]] = deque(maxlen=8)  # text, began, transcribed
 
     def _event(self, text: str, **more: Any) -> str:
         return text.format(owner=self.owner, **more)
@@ -331,7 +381,15 @@ class Handover:
             reader, writer, channel_id = line
             self.leg = s.owner_leg = OwnerLeg(reader, writer, s.rate, channel_id, s.side, self._speech_started)
             log.info("call %s: the owner answered; briefing", call.id)
-            return await self._briefing()
+            try:
+                # A hard limit: the loop's own deadline is only looked at between
+                # steps, and a slow speech or model call would stretch it.
+                result = await asyncio.wait_for(self._briefing(), BRIEFING_MAX_SECONDS)
+            except TimeoutError:
+                log.warning("call %s: the briefing ran past %d s; back to the callee", call.id, BRIEFING_MAX_SECONDS)
+                call.notes.append(f"Rang {self.owner} to bring them in; it took too long and was given up.")
+                return self._callee_gone() if s.hung_up else self._event(NO_DECISION)
+            return await self._conference() if result is JOINING else result
         finally:
             if self.leg is not None:
                 await self.leg.close()
@@ -378,9 +436,35 @@ class Handover:
         text = (await self.s._stt(pcm)).strip()
         if text and not same_words(text, self.s._speaking_line):
             self.call.add_transcript("callee", text, at=began)
-            self._last_callee = (text, time.monotonic())
+            self._callee_lines.append((text, began, time.time()))
 
-    async def _briefing(self) -> str | None:
+    async def _callee_lines_first(self, began: float) -> None:
+        """Before an owner's line is acted on: if the callee was speaking at about
+        the same time, have their side written down first. The owner's phone on
+        speaker sends the callee's words back on the owner's line, and that copy
+        can arrive first. Without the original to compare with it would count
+        as the owner's own request."""
+        s = self.s
+        if not (s.segmenter.in_speech or abs(s._speech_began - began) < ECHO_SECONDS):
+            return
+        until = time.monotonic() + ECHO_SETTLE_SECONDS
+        while s.segmenter.in_speech and not s.hung_up and time.monotonic() < until:
+            await asyncio.sleep(0.02)
+        kept = []
+        while not s.side.empty():
+            item = s.side.get_nowait()
+            if item[0] == "callee" and item[1] is not HANGUP:
+                await self._callee_line(item[1], item[2])
+            else:
+                kept.append(item)
+        for item in kept:
+            s.side.put_nowait(item)
+
+    def _is_echo(self, text: str, began: float) -> bool:
+        return any(at - ECHO_SECONDS < began < done + ECHO_SECONDS and same_words(text, said)
+                   for said, at, done in self._callee_lines) or same_words(text, self.s._speaking_line)
+
+    async def _briefing(self):
         s, call, leg = self.s, self.call, self.leg
         deadline = time.monotonic() + BRIEFING_MAX_SECONDS
         # The first words don't wait for a model: who is on hold.
@@ -415,7 +499,7 @@ class Handover:
                                                      list(call.notes), heard=text)
                 decision, message = reply["decision"], reply["message"].strip()
             if decision == "join":
-                return await self._conference()
+                return JOINING
             if decision == "try_harder":
                 call.notes.append(f"{self.owner} was asked and wanted the assistant to carry on.")
                 return self._event(TRY_HARDER)
@@ -460,19 +544,24 @@ class Handover:
             if who == "callee":
                 await self._callee_line(pcm, began)
                 continue
+            await self._callee_lines_first(began)
             text = (await s._stt(pcm)).strip()
             if not text:
                 continue
-            said, at = self._last_callee
-            if (time.monotonic() - at < ECHO_SECONDS and same_words(text, said)) or same_words(text, s._speaking_line):
+            if self._is_echo(text, began):
                 log.info("call %s: the owner's line carried the other side's words; ignored", call.id)
                 continue
             call.add_transcript("owner", text, at=began)
+            if stale(began, pcm, s.rate):
+                log.info("call %s: an owner's line waited too long to act on; written down only", call.id)
+                continue
             order = command(text, self.names)
             if order == "leave":
                 await self._say_to_both("Okay, I'll leave you to it.")
+                await s._wait_drained(timeout=5)
                 call.add_transcript("agent", self._event(LEFT_MARK))
                 self.left = True
+                leg.listening = False  # from here both lines are only carried across
                 continue
             if order == "quiet":
                 self._speech_started()

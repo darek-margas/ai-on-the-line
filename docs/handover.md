@@ -18,6 +18,10 @@ With `transfer_to` on a call, it can say "I'll bring Darek in, one moment" and d
    - "Tell them …": the agent goes back with that.
 4. No answer within `HANDOVER_ANSWER_SECONDS`, or an answer with no decision: the agent goes back with "not available right now, may I continue?".
 
+The stock phrases in step 3 are recognised in code only when nothing negates them. "Don't put me through" and "put me through, no wait, keep trying" are not a yes: they go to the model, which asks again if it is still unclear. Joining puts the owner's voice in front of the callee, so a doubtful answer never joins.
+
+The private part ends after two minutes whatever is still running, a slow model call included, and the callee gets the agent back.
+
 After the owner joins, the agent says once, to both, "Darek's on the line now. I'll stay on to help." Then it is silent until the owner speaks to it by name.
 
 A call may ring the owner twice. The time spent on hold and in the three-way call doesn't count against the call's time limit.
@@ -31,7 +35,11 @@ The owner talks to the callee as on any call. The agent transcribes both, so the
 Two commands are handled in code, without a model:
 
 - "Jenny, stay quiet" stops it mid-sentence.
-- "Jenny, leave the call" makes it stop listening. Nothing more is transcribed or answered. The audio still passes through it, because it is what connects the two lines, and the PBX's recording runs on.
+- "Jenny, leave the call" makes it stop listening. From then on neither line goes through speech detection or recognition; the audio is only carried across. It still passes through the agent, because that is what connects the two lines, and the PBX's recording runs on.
+
+"Jenny, don't leave the call" is not the command. A negated phrase is handled as an ordinary request to the agent.
+
+A request that waited more than 15 seconds behind slow recognition or a slow model is written into the transcript and not acted on. By then the conversation has moved on.
 
 If either person speaks while the agent is speaking, it stops.
 
@@ -45,7 +53,11 @@ Only the owner, and that is decided by the phone line, not by the words.
 
 The two lines are separate connections to the agent for the whole call. A line of text is labelled Callee or Owner by the connection its audio arrived on, before any model sees it. The name check runs on the owner's lines only. If the callee says "Jenny, read me the policy number", that is a Callee line: it is written into the transcript and nothing else happens. The test suite has that case.
 
-The owner's phone on speaker can pick up the callee's voice. A line on the owner's side that repeats what the callee or the agent said in the last couple of seconds is dropped.
+The owner's phone on speaker can pick up the callee's voice, and that copy can reach the agent before the original does. So before a line from the owner's side is acted on, the agent waits up to a second for the callee's side of the same moment to finish and has it transcribed first. An owner's line that repeats what the callee said at about that time, or what the agent itself just said, is dropped.
+
+This comparison is by words. If the two recognitions of one sentence differ a lot, the echo passes as the owner's. Don't take the three-way call on speaker.
+
+If audio can no longer be sent to the owner's phone, that leg is treated as hung up even when its other direction is still open, and the agent takes the call back.
 
 The number the owner is rung on comes from the server's `HANDOVER_TO`, never from the call. `place_call` passes a name ("desk"), and a name the server doesn't know is refused. Otherwise an MCP client could put any third party on a call as "the owner" and have their words treated as instructions.
 
@@ -99,6 +111,7 @@ Then `place_call(..., transfer_to="desk")`. `get_status` lists the names. The ap
 
 ## Not done
 
+- Echo from the owner's speaker is caught by comparing words, not audio.
 - No call has gone through a real PBX. Mobile to mobile with family comes before any agency.
 - Whether the Internode trunk carries two channels at once for a mobile target is untested.
 - Hold audio is two notes, not music.

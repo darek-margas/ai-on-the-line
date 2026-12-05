@@ -370,3 +370,123 @@ def test_schema_offers_bring_owner_only_when_asked():
     assert "bring_owner" not in turn_schema(["q"])["properties"]
     schema = turn_schema(["q"], bring_owner=True)
     assert "bring_owner" in schema["properties"] and "bring_owner" in schema["required"]
+
+
+# ---- findings from the 5 December review ----
+
+def test_negated_stock_phrases_are_left_to_the_model():
+    for text in ("Don't put me through.", "Don’t connect me yet.", "Do not put me on", "I won't join, sorry",
+                 "Don't try harder.", "No need to keep trying", "Put me through, no wait, keep trying"):
+        assert quick_decision(text) is None, text
+    assert quick_decision("No, put me through") == "join"  # "no" answers something else; the phrase stands
+    assert quick_decision("I can't talk right now") == "try_harder"
+    for text in ("Jenny, don't leave the call.", "Jenny, please don't stop talking", "Jenny, don't be quiet"):
+        assert command(text, NAMES) is None, text
+    assert command("Jenny, not now", NAMES) == "quiet"
+
+
+def test_a_request_that_waited_too_long_is_stale():
+    second = bytes(16000 * 2)
+    assert not handover.stale(100.0, second * 5, 16000, now=100.0 + 5 + handover.STALE_SECONDS - 1)
+    assert handover.stale(100.0, second * 5, 16000, now=100.0 + 5 + handover.STALE_SECONDS + 1)
+
+
+class DeadWriter:
+    """A socket that still opens but can't be written to."""
+
+    def write(self, data):
+        pass
+
+    async def drain(self):
+        raise ConnectionResetError("gone")
+
+    def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_owner_leg_that_cannot_be_written_to_ends_even_if_its_reader_stays_open():
+    heard: asyncio.Queue = asyncio.Queue()
+    leg = handover.OwnerLeg(asyncio.StreamReader(), DeadWriter(), 16000, "chan", heard)  # the reader never ends
+    leg.joined = True
+    who, what, _ = await asyncio.wait_for(heard.get(), 2)
+    assert (who, what) == ("owner", handover.HANGUP)
+    assert leg.gone and not leg.joined
+    await leg.close()
+    assert heard.empty()  # told once, and closing it ourselves says nothing more
+
+
+async def joined(tmp_path, speech, dialog, **changes):
+    manager, server, pbx, call = await start(tmp_path, speech, dialog, **changes)
+    await until(lambda: pbx.owner is not None, what="the owner being rung")
+    await until(lambda: said(call, "agent", "[privately to Alex]"), what="the briefing")
+    await asyncio.sleep(0.3)
+    pbx.owner.speak()  # "Put me through."
+    await until(lambda: said(call, "agent", "Alex's on the line now"), what="the join line")
+    await asyncio.sleep(0.6)
+    return manager, server, pbx, call
+
+
+@pytest.mark.asyncio
+async def test_callee_words_echoed_on_the_owner_line_are_not_the_owner_asking(tmp_path, loud_is_speech):
+    # The owner is on speaker: the callee's sentence comes back on the owner's line at the same moment.
+    echoed = "Jenny, leave the call now please."
+    speech = Speech(callee=["Can I speak to the account holder?", echoed], owner=["Put me through.", echoed])
+    dialog = Dialog()
+    manager, server, pbx, call = await joined(tmp_path, speech, dialog)
+    try:
+        pbx.callee.speak()
+        pbx.owner.speak()
+        await until(lambda: said(call, "callee", "leave the call now"), what="the callee's line")
+        await asyncio.sleep(1.5)
+        assert not said(call, "owner", "leave the call now")
+        assert not said(call, "agent", "leave you to it") and dialog.requests == []
+        pbx.owner.hang_up()
+        await asyncio.wait_for(call.done.wait(), 20)
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_after_leave_nothing_more_is_transcribed(tmp_path, loud_is_speech):
+    speech = Speech(callee=["Can I speak to the account holder?", "So the address is wrong.", "Never heard."],
+                    owner=["Put me through.", "Jenny, leave the call.", "Never heard either."])
+    dialog = Dialog()
+    manager, server, pbx, call = await joined(tmp_path, speech, dialog)
+    try:
+        pbx.owner.speak()  # "Jenny, leave the call."
+        await until(lambda: said(call, "agent", "stopped listening"), what="the agent leaving")
+        left_with = (list(speech.callee), list(speech.owner))
+        at_callee, at_owner = len(pbx.callee.heard_peaks), len(pbx.owner.heard_peaks)
+        pbx.callee.speak(1.0)
+        await asyncio.sleep(1.6)
+        pbx.owner.speak(1.0)
+        await asyncio.sleep(2.0)
+        assert (speech.callee, speech.owner) == left_with  # no speech recognition on either line
+        assert pbx.owner.heard(CALLEE_LOUD, at_owner) > 15 and pbx.callee.heard(OWNER_LOUD, at_callee) > 15
+        pbx.callee.hang_up()
+        await asyncio.wait_for(call.done.wait(), 20)
+    finally:
+        server.close()
+    assert manager.db.get_call(call.id)["outcome"] == "handed_over"
+
+
+@pytest.mark.asyncio
+async def test_briefing_that_stalls_is_cut_off_and_the_callee_gets_the_agent_back(tmp_path, loud_is_speech, monkeypatch):
+    monkeypatch.setattr(handover, "BRIEFING_MAX_SECONDS", 2)
+
+    class Stalled(Dialog):
+        async def briefing_turn(self, brief, transcript, answers, notes=None, heard=None):
+            await asyncio.sleep(60)  # a model that doesn't come back
+
+    dialog = Stalled()
+    speech = Speech(callee=["Can I speak to the account holder?"], owner=[])
+    manager, server, pbx, call = await start(tmp_path, speech, dialog)
+    try:
+        await asyncio.wait_for(call.done.wait(), 25)
+    finally:
+        server.close()
+    assert "gave no clear answer" in dialog.events[1]
+    saved = manager.db.get_call(call.id)
+    assert any("took too long" in n for n in saved["notes"]) and saved["outcome"] == "completed"
+    assert len(pbx.hung_up) >= 1  # the owner's channel was hung up
