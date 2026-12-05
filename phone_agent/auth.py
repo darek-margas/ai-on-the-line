@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 
 COOKIE = "phone_agent_token"
 COOKIE_DAYS = 90
+LOGIN_BODY_MAX = 8192  # the sign-in form is one token; anyone can post to it, so don't read more
 
 
 class TokenAuth:
@@ -94,6 +95,10 @@ class TokenAuth:
             while True:
                 message = await receive()
                 body += message.get("body", b"")
+                if len(body) > LOGIN_BODY_MAX:
+                    log.warning("Refused POST /login: body over %d bytes", LOGIN_BODY_MAX)
+                    return await _respond(send, 413, b"Too much sent to the sign-in form.",
+                                          [(b"content-type", b"text/plain; charset=utf-8"), (b"connection", b"close")])
                 if not message.get("more_body"):
                     break
             entered = parse_qs(body.decode()).get("token", [""])[0].strip()
