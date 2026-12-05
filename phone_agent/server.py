@@ -741,6 +741,10 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 + (f"<p><b>May tell them</b></p><ul>{shared}</ul>" if shared else "")
                 + (f"<p><b>Must not</b></p><ul>{forbidden}</ul>" if forbidden else "")
                 + (f"<p><b>Context:</b> {esc(brief['context'])}</p>" if brief.get("context") else "")
+                + ("<p><b>What the caller said when they rang back</b> (their words; nobody checked who they "
+                   "were)</p><ul>" + "".join(f"<li>{esc(k.replace('_', ' '))}: {esc(v)}</li>"
+                                             for k, v in brief["caller_said"].items()) + "</ul>"
+                   if brief.get("caller_said") else "")
                 + (f"<p><b>Goal:</b> {esc(brief['goal'])}</p>" if brief.get("goal") else "")
                 + (f"<p>Time limit: {round(limit / 60)} minutes.</p>" if limit else "")
                 + ("<p>Says the call is recorded if their announcement says so.</p>"

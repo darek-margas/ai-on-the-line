@@ -84,7 +84,7 @@ A match attaches the caller's recorded answers to the original call. Only fixed 
 
 If the matched call left questions unanswered and the campaign is still open, the server proposes a call back. "Unanswered" is judged on the original call alone. The callback's answers are recorded under the campaign's questions, which are not the call's, and the server doesn't try to decide whether one covers the other. The owner does that when approving. It dials the number the original call dialled. The number that rang in is never dialled, so a caller can't steer a call to a number of their choosing.
 
-Its brief is the original brief with only the open questions, plus what the caller said as a quoted block marked as a caller's words and not instructions.
+Its brief is the original brief with only the open questions. What the caller said is not put into the brief's context. It travels in a field of its own, `caller_said`, and the model on the return call sees it in a separate section headed as a caller's words that nobody has checked. Each item is flattened to one line with its quote marks and `#` removed, so nothing a caller says can look like another part of the brief. The approval page shows it the same way, apart from the context.
 
 It always waits for the owner's approval on its page, also when the number was approved before. With `CALL_APPROVAL=off` no return call is proposed, because nobody would look at it; the callback still shows on the campaign.
 
@@ -152,6 +152,8 @@ None of these is a secret. The protection is that the screener holds nothing wor
 - Ring during a campaign, say they're returning a call, and hear the purpose and `incoming_share`. That is why the owner reads both before approving.
 - Name a business that was rung and have their words attached to its call, marked as a caller's. A return call then goes to the real business, after approval, with the quote in its brief.
 - Nothing with a withheld number and no business name: that call is an ordinary screened call.
+
+Problems that are known and not fixed are in [known problems](known-problems.md#campaigns-and-callbacks).
 
 ## Not done yet
 
