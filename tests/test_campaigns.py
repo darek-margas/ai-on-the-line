@@ -130,6 +130,44 @@ def test_whisper_spelling_needs_an_alias(tmp_path):
     assert name_score("the", "The Motel") == 0 and name_score("inn", "Hay Motor Inn") == 0  # too little to go on
 
 
+def waiting(manager, phone, callee, campaign, created, **schedule):
+    """A call of the campaign that hasn't been dialled: scheduled, or between retries."""
+    call = row(manager, phone, callee, campaign.id, created=created)
+    call.update(status="scheduled", outcome=None, started=None, ended=None, schedule=schedule)
+    manager.db.save_call(call)
+    return call
+
+
+def test_a_call_that_was_never_dialled_is_not_what_a_callback_returns(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    now = time.time()
+    # Only a scheduled call to the motel: nobody can be ringing back about it, by number or by name.
+    later = waiting(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign, now, run_at=now + 86400)
+    assert match(manager, campaign, MOTEL, "") is None
+    assert match(manager, campaign, MOBILE, "Nicholas Royal Motel") is None
+
+    # Rung yesterday, and a second call scheduled since: the callback is about the one that went out.
+    rung = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, created=now - 86400)
+    assert match(manager, campaign, MOTEL, "").call["id"] == rung["id"]
+    assert match(manager, campaign, MOBILE, "Nicholas Royal Motel").call["id"] == rung["id"]
+    assert later["id"] != rung["id"]
+
+    # Between retries it has been dialled, and it is the newest attempt at that place.
+    retrying = waiting(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign, now - 3600,
+                       retries=1, retry_minutes=30, attempts=[{"at": now - 600, "note": "no answer", "cause": 19}])
+    assert match(manager, campaign, MOTEL, "").call["id"] == retrying["id"]
+
+    # A call cancelled before it went out never counts; one cancelled while ringing does.
+    gone = waiting(manager, VISITOR_CENTRE, "Hay Visitor Information Centre", campaign, now)
+    gone.update(status="cancelled")
+    manager.db.save_call(gone)
+    assert match(manager, campaign, VISITOR_CENTRE, "") is None
+    gone["schedule"] = {"dialled": now - 60}
+    manager.db.save_call(gone)
+    assert match(manager, campaign, VISITOR_CENTRE, "").call["id"] == gone["id"]
+
+
 def test_incoming_calls_and_return_calls_are_not_candidates(tmp_path):
     manager = manager_for(tmp_path)
     campaign = open_one(manager)

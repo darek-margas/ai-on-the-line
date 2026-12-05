@@ -182,10 +182,27 @@ def _identity(phone: str, rules: DialRules) -> str | None:
         return None
 
 
+DIALLED_STATUSES = {"dialing", "ringing", "connected", "finished", "not_answered"}
+
+
+def dialled_at(call: dict[str, Any]) -> float | None:
+    """When this call last went out to the PBX, or None if it never did. Nobody
+    rings back a call that is still waiting for its time or for approval. A
+    call that failed or was cancelled counts only if it got as far as dialling."""
+    schedule = call.get("schedule") or {}
+    attempts = schedule.get("attempts") or []
+    at = schedule.get("dialled") or (attempts[-1].get("at") if attempts else None) or call.get("started")
+    if at:
+        return float(at)
+    # Calls recorded before the dial time was kept: go by how they ended.
+    return float(call["created"]) if call.get("status") in DIALLED_STATUSES else None
+
+
 def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, rules: DialRules,
                    settings: Settings) -> Match | None:
     """The outgoing call of this campaign that an incoming call belongs to, or
-    None. calls: the campaign's calls, any order."""
+    None. calls: the campaign's calls, any order. Only calls that were dialled:
+    where a place was rung more than once, the one dialled last."""
     if never_rings_back(organisation, settings.never):
         return None
     candidates = []
@@ -194,13 +211,15 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
             continue
         if never_rings_back(call.get("callee") or "", settings.never):
             continue
+        if dialled_at(call) is None:
+            continue
         try:
             if number_is_type(call["phone"], rules, settings.never_types):
                 continue
         except ValueError:
             continue
         candidates.append(call)
-    candidates.sort(key=lambda c: c["created"], reverse=True)
+    candidates.sort(key=dialled_at, reverse=True)
 
     rang_from = _identity(caller, rules)
     if rang_from:

@@ -853,6 +853,7 @@ class CallManager:
         if self._too_late(call):
             return
         call.status = "dialing"
+        call.schedule["dialled"] = time.time()  # a callback can only belong to a call that went out
         # Our id for the channel, chosen before the request: if the reply is lost,
         # the PBX may be dialling anyway, and this is what hangs it up.
         call.channel_id = str(uuid.uuid4())

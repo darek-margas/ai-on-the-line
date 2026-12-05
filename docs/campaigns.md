@@ -71,6 +71,8 @@ The same brief goes to every caller. There is no "share more once the caller is 
 
 The matching is in [`phone_agent/campaigns.py`](../phone_agent/campaigns.py).
 
+Only calls that were actually dialled are considered. A call still waiting for its time or for approval can't be what someone is ringing back about, so it is never matched; where a place was rung more than once, the callback goes to the call dialled last.
+
 1. If the caller's number is one the campaign dialled, that call is the match.
 2. Otherwise the organisation the caller named is compared with each callee's name. It must score at least `CALLBACK_THRESHOLD` and lead the next-best place by `CALLBACK_MARGIN`. Two places that sound alike give no match.
 
@@ -161,6 +163,6 @@ Problems that are known and not fixed are in [known problems](known-problems.md#
 - The name match is plain string similarity. A business that answers with a different trading name than the one written in `callee` won't match by name.
 - A single-word name ("Umoona" for "Umoona Opal Mine & Museum") matches by number only.
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".
-- A callback that comes in while its call is still waiting or on the line is attached to it, but no return call is proposed, then or later.
+- A callback that comes in while its call is still on the line is attached to it, but no return call is proposed, then or later.
 - A call that has already been dialled can't be moved into a campaign.
 - A return call is proposed whenever the original call left questions open, also when the callback has just answered them in other words.
