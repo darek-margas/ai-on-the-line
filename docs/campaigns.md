@@ -2,11 +2,56 @@
 
 A campaign is a set of calls for one purpose, open for a few days. While it is open, the assistant that answers incoming calls knows that purpose, so a business ringing back gets asked the questions instead of being told "I'll pass on a message".
 
-## Why
+## The problem
 
 On 30 November 2026 the agent rang seven places about one night's accommodation. Two rang back. The motel rang from a mobile, the visitor centre from the number that had been dialled. Both reached the screener, which knew nothing about the calls, took a message, and the answers arrived a day late through me. The visitor centre hung up during the nine-second greeting.
 
-The obvious fix is to let the screener look up the earlier call. I didn't build that. The screener talks to whoever rings, and anything it can read, a caller can talk it into saying.
+Small businesses ring back. They miss a call at the desk, see the number, and return it an hour later from whatever phone is nearest. An agent that places calls and can't take the reply loses the people most willing to answer.
+
+## The idea, and the part I didn't build
+
+The obvious fix is to let the screener look up the earlier call: who was rung, what was asked, what they said. I didn't build that. The screener talks to whoever rings, and anything it can read, a caller can talk it into saying.
+
+So the work is split in two.
+
+The model on the phone is given one sentence of purpose, a few questions and a short list of facts it may share. All of it is written to be heard by a stranger. It asks the questions and records the answers.
+
+Everything that needs the call history happens in code after the caller has hung up: working out which call the callback belongs to, attaching the answers, and proposing a call back if questions are still open. No model reads the caller's words to make those decisions, and the caller is no longer on the line to argue with the result.
+
+## One callback, start to finish
+
+The example is the 30 November case as it would run now.
+
+1. The MCP client opens a campaign: purpose "a room in Hay for a family of five on the night of 18 January", two questions (is a room free, price per night), and `incoming_share` of "it is for one night".
+2. The owner reads those on the campaign's page and approves it.
+3. The client places seven calls with the campaign's id. The motel doesn't answer. The agent leaves a voicemail ending "You can ring this number back and I'll pick up."
+4. An hour later someone rings from a mobile. The screener answers with the short greeting. The caller says they're from the Nicholas Royal Motel returning a call about a room.
+5. The screener says what the enquiry is about, asks the two questions, and takes the answers. Asked which dates exactly, or who else was rung, it says it doesn't have other details in front of it.
+6. The caller hangs up. The server compares the mobile number with the numbers dialled: no match. It compares "Nicholas Royal Motel" with the seven callee names: one clear match.
+7. The answers are attached to the motel's original call. `get_campaign` and the call's page now show them, marked as a caller's words.
+8. The original call was a voicemail, so its own questions are all still open. The server proposes a call back to the motel's own number, with those questions and the caller's words quoted in the brief. It waits on its page for the owner, who rejects it if the callback already said enough.
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant S as Server
+    participant O as Owner
+    participant M as In-call model
+    participant B as Business
+
+    C->>S: open_campaign(purpose, questions, shares)
+    O->>S: approve on /campaigns/<id>
+    C->>S: place_call(campaign_id)
+    S->>B: call (voicemail, or questions left open)
+    B->>M: rings back, from any phone
+    Note over M: knows the purpose, the questions<br/>and incoming_share. No call history.
+    M->>S: caller's name, business, answers
+    Note over S: after hang-up, in code:<br/>match by number, then by name
+    S->>C: get_campaign shows the callback on its call
+    S-->>O: return call proposed, if questions are open
+    O-->>S: approve
+    S-->>B: dials the number dialled before
+```
 
 ## What the in-call model knows
 
@@ -20,9 +65,11 @@ It gets no list of who was rung, no call's brief, answers or transcript, and no 
 
 The greeting is shortened to "Hi, {owner}'s assistant speaking. How can I help?" while a campaign is live.
 
+The same brief goes to every caller. There is no "share more once the caller is identified", because the model has nothing to identify a caller against. If a fact should only reach a business that was actually rung, put it in `may_share`, which is used on calls the agent places, and leave it out of `incoming_share`.
+
 ## Which call a callback belongs to
 
-That is worked out in code after the caller has hung up ([`phone_agent/campaigns.py`](../phone_agent/campaigns.py)). No model reads the caller's words to decide it.
+The matching is in [`phone_agent/campaigns.py`](../phone_agent/campaigns.py).
 
 1. If the caller's number is one the campaign dialled, that call is the match.
 2. Otherwise the organisation the caller named is compared with each callee's name. It must score at least `CALLBACK_THRESHOLD` and lead the next-best place by `CALLBACK_MARGIN`. Two places that sound alike give no match.
@@ -31,11 +78,11 @@ One word is not enough for a name match unless it is the callee's whole name: "a
 
 Never matched: a caller naming a bank, a tax office, a telco or anything else on the `CALLBACK_NEVER` list, calls placed to such organisations, and calls placed to 13/1300/1800 numbers. Those don't ring back, and people pretending to be them do.
 
-A match attaches the caller's recorded answers to the original call. Only fixed fields travel: caller name, organisation, reason, message, callback number and the campaign's own questions. `get_campaign` and the call's page show them. Incoming calls that matched nothing are listed separately on the campaign.
+A match attaches the caller's recorded answers to the original call. Only fixed fields travel: caller name, organisation, reason, message, callback number and the campaign's own questions. Incoming calls that matched nothing are listed separately on the campaign, so a callback from a business whose name didn't match is still there to read.
 
 ## The return call
 
-If the matched call left questions unanswered and the campaign is still open, the server proposes a call back. It dials the number the original call dialled. The number that rang in is never dialled, so a caller can't steer a call to a number of their choosing.
+If the matched call left questions unanswered and the campaign is still open, the server proposes a call back. "Unanswered" is judged on the original call alone. The callback's answers are recorded under the campaign's questions, which are not the call's, and the server doesn't try to decide whether one covers the other. The owner does that when approving. It dials the number the original call dialled. The number that rang in is never dialled, so a caller can't steer a call to a number of their choosing.
 
 Its brief is the original brief with only the open questions, plus what the caller said as a quoted block marked as a caller's words and not instructions.
 
@@ -48,13 +95,40 @@ Limits, per day: one return call per original call, one per caller's number, fiv
 From the MCP client:
 
 1. `open_campaign(name, purpose, days, questions, may_share, incoming_share)`.
-2. The owner approves it on `/campaigns/<id>` with the approval token. Until then calls can be placed for it, and incoming callers hear nothing about it. With `CALL_APPROVAL=off` it is live at once.
+2. The owner approves it on `/campaigns/<id>` with the approval token. The client can't approve it. Until then calls can be placed for it, and incoming callers hear nothing about it. With `CALL_APPROVAL=off` it is live at once.
 3. `place_call(..., campaign_id=...)` for each call. The campaign's `may_share` is added to the call's. Unless caller ID is hidden on the call, the agent ends a voicemail with "You can ring this number back and I'll pick up."
-   A call that was placed without a campaign and hasn't been dialled yet goes in with `add_to_campaign(campaign_id, call_ids)`. That needs the campaign approved, because its `may_share` goes into calls the owner may have approved already. A call that has been dialled can't be added.
 4. `get_campaign(campaign_id)` for the calls, their open questions and callbacks.
 5. `close_campaign(campaign_id)`, or it ends by itself after `days`.
 
 One campaign can be open at a time. Two would put two purposes in front of every caller.
+
+### Writing the three public fields
+
+`purpose`, `questions` and `incoming_share` are what a stranger can get out of the screener. Write them that way.
+
+The purpose is one sentence that makes sense said aloud after "it's about": "a room in Hay for a family of five on the night of 18 January". No surname, home suburb or budget.
+
+Keep the questions few and answerable by any of the businesses rung: availability, total price, what the price covers, who to ask for. The detailed questions for one supplier belong in that call's own brief. A campaign opened with thirty questions makes every callback a thirty-question interview.
+
+`incoming_share` is for what a returning caller needs in order to answer: party size, the dates. It should be shorter than `may_share`.
+
+### Calls placed before the campaign
+
+Calls that were scheduled without a campaign go in with `add_to_campaign(campaign_id, call_ids)`, as long as they haven't been dialled. Each then counts as placed for the campaign and gets its `may_share`.
+
+That needs the campaign approved first, because the share list goes into calls the owner may have approved already. A call that has been dialled can't be added, and neither can an incoming call or a return call. To have a finished call in a campaign, place it again with `campaign_id`.
+
+### A client that doesn't see the tools
+
+The campaign tools appear when the server is upgraded. A client that stored the tool list when it was connected keeps the old one. ChatGPT did: after the upgrade it still listed five tools until the connector was refreshed in its settings and a new conversation started.
+
+## What the owner sees
+
+`/campaigns` lists campaigns; `/campaigns/<id>` shows one. Opened with the approval token, the page has the Approve and Close buttons. Opened with the ordinary token it shows the same content with "Waiting for your approval".
+
+The page shows the purpose, questions and both share lists as they will be used, then each call with its open questions and any callbacks attached to it, then incoming calls that matched nothing.
+
+A proposed return call appears like any other call waiting for approval, with the caller's words quoted in its brief.
 
 ## Settings
 
@@ -81,8 +155,10 @@ None of these is a secret. The protection is that the screener holds nothing wor
 
 ## Not done yet
 
-- Tested on replays of the 30 November calls and on made-up cases. No real callback has gone through it.
+- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. No real callback has gone through it yet.
 - The name match is plain string similarity. A business that answers with a different trading name than the one written in `callee` won't match by name.
 - A single-word name ("Umoona" for "Umoona Opal Mine & Museum") matches by number only.
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".
 - A callback that comes in while its call is still waiting or on the line is attached to it, but no return call is proposed, then or later.
+- A call that has already been dialled can't be moved into a campaign.
+- A return call is proposed whenever the original call left questions open, also when the callback has just answered them in other words.
