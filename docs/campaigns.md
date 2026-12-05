@@ -50,6 +50,7 @@ From the MCP client:
 1. `open_campaign(name, purpose, days, questions, may_share, incoming_share)`.
 2. The owner approves it on `/campaigns/<id>` with the approval token. Until then calls can be placed for it, and incoming callers hear nothing about it. With `CALL_APPROVAL=off` it is live at once.
 3. `place_call(..., campaign_id=...)` for each call. The campaign's `may_share` is added to the call's. Unless caller ID is hidden on the call, the agent ends a voicemail with "You can ring this number back and I'll pick up."
+   A call that was placed without a campaign and hasn't been dialled yet goes in with `add_to_campaign(campaign_id, call_ids)`. That needs the campaign approved, because its `may_share` goes into calls the owner may have approved already. A call that has been dialled can't be added.
 4. `get_campaign(campaign_id)` for the calls, their open questions and callbacks.
 5. `close_campaign(campaign_id)`, or it ends by itself after `days`.
 

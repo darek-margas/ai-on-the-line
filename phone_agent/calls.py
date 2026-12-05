@@ -376,6 +376,32 @@ class CallManager:
         self.db.save_campaign(campaign.to_row())
         return True
 
+    def add_to_campaign(self, campaign_id: str, call_id: str) -> str | None:
+        """Put a call that hasn't been dialled into a campaign, as if it had been
+        placed for it. None if done, else why not. The campaign has to be
+        approved: its share list goes into a call the owner may have approved
+        already."""
+        campaign = self.get_campaign(campaign_id)
+        if campaign is None or not campaign.is_live():
+            return f"campaign {campaign_id} isn't open and approved"
+        call = self.calls.get(call_id)
+        if call is None or call.status not in PENDING_STATUSES or call.channel_id:
+            return "only a call that is scheduled or waiting for approval can be added"
+        if call.brief.direction != "outbound" or call.links.get("return_of"):
+            return "only a call placed by a client can be added, not a return call"
+        if call.campaign == campaign_id:
+            return None
+        if call.campaign is not None:
+            return f"it already belongs to campaign {call.campaign}"
+        brief = call.brief
+        brief.may_share = brief.may_share + [item for item in campaign.may_share if item not in brief.may_share]
+        hidden = self.hides_number(call.phone, call.schedule.get("hide_number"))
+        if not hidden and campaigns.VOICEMAIL_CLOSING not in brief.context:
+            brief.context += campaigns.VOICEMAIL_CLOSING
+        call.campaign = campaign_id
+        call.changed()
+        return None
+
     def campaign_calls(self, campaign_id: str) -> list[dict[str, Any]]:
         """A campaign's calls, oldest first; a call still held in memory as it is now."""
         return [self.calls[row["id"]].to_row() if row["id"] in self.calls else row

@@ -449,6 +449,23 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         return [campaign_report(campaigns.from_row(row), calls=False) for row in db.campaigns(limit)]
 
     @mcp.tool(annotations=changes)
+    async def add_to_campaign(campaign_id: str, call_ids: list[str]) -> dict:
+        """Add calls that were placed without a campaign to one, before they are dialled. Each must still be
+        scheduled or waiting for approval; the campaign must be open and approved. The call then counts as placed
+        for the campaign: it gets the campaign's may_share, and someone who rings back can be matched to it.
+        A call that has been dialled can't be added: place it again with campaign_id if it needs repeating."""
+        added, refused = [], {}
+        for call_id in call_ids[:50]:
+            why_not = manager.add_to_campaign(campaign_id, call_id)
+            if why_not is None:
+                added.append(call_id)
+            else:
+                refused[call_id] = why_not
+        if added:
+            log.info("campaign %s: %d call(s) added", campaign_id[:8], len(added))
+        return {"added": added, "refused": refused}
+
+    @mcp.tool(annotations=changes)
     async def close_campaign(campaign_id: str) -> dict:
         """Close a campaign. Incoming callers are no longer told about it and no more return calls are proposed.
         Its calls and what was matched to them stay."""

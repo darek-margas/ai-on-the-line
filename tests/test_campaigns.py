@@ -213,6 +213,37 @@ async def test_call_for_a_campaign_gets_its_share_list_and_the_voicemail_closing
         manager.start_call(MOTEL, dataclasses.replace(brief), campaign="nope")
 
 
+@pytest.mark.asyncio
+async def test_scheduled_call_can_be_added_to_an_approved_campaign(tmp_path):
+    manager = manager_for(tmp_path)
+    brief = Brief(goal="g", callee="Motel", opening_line="Hi, I'm Alex's assistant.", questions={"q": "q?"},
+                  may_share=["five people"])
+    later = time.time() + 3600
+    call = manager.start_call(MOTEL, brief, run_at=later, approved_by="owner")
+    other = manager.start_call(VISITOR_CENTRE, dataclasses.replace(brief), run_at=later, approved_by="owner")
+    waiting = open_one(manager, approved=False)
+    assert "approved" in manager.add_to_campaign(waiting.id, call.id)
+    assert call.campaign is None and call.brief.may_share == ["five people"]
+    manager.approve_campaign(waiting.id)
+
+    assert manager.add_to_campaign(waiting.id, call.id) is None
+    assert manager.add_to_campaign(waiting.id, call.id) is None  # twice changes nothing
+    assert call.brief.may_share == ["five people", "arriving about 6 pm"]
+    assert call.brief.context.count("ring this number back") == 1
+    stored = manager.db.get_call(call.id)
+    assert stored["campaign"] == waiting.id and stored["brief"]["may_share"] == call.brief.may_share
+    assert [c["id"] for c in manager.campaign_calls(waiting.id)] == [call.id]
+
+    assert "scheduled" in manager.add_to_campaign(waiting.id, "nope")
+    ended = row(manager, MOTEL, "Motel")
+    assert "scheduled" in manager.add_to_campaign(waiting.id, ended["id"])
+    manager.close_campaign(waiting.id)
+    assert "isn't open" in manager.add_to_campaign(waiting.id, other.id)
+    assert other.campaign is None
+    for c in (call, other):
+        await manager.cancel(c.id)
+
+
 # ---- an incoming call that returns one ----
 
 def incoming(manager, campaign, phone=MOBILE, organisation="Nicholas Royal Motel", **answers):
