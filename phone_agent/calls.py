@@ -289,8 +289,9 @@ class CallManager:
             if belongs is None or not belongs.is_open():
                 raise ValueError(f"campaign {campaign} isn't open")
             brief.may_share = brief.may_share + [item for item in belongs.may_share if item not in brief.may_share]
-            if not self.hides_number(phone, hide_number) and campaigns.VOICEMAIL_CLOSING not in brief.context:
-                brief.context += campaigns.VOICEMAIL_CLOSING  # they can only ring back a number they can see
+            if not self.hides_number(phone, hide_number):  # they can only ring back a number they can see
+                brief.context = campaigns.with_ring_back(brief.context, belongs, self.cfg.owner_name,
+                                                         zone or self.cfg.timezone, self.cfg.callback_number)
         why = None if must_approve else approved_by or self.auto_approval(phone)
         call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db,
                          campaign=campaign, links=dict(links or {}))
@@ -389,15 +390,15 @@ class CallManager:
             return "only a call that is scheduled or waiting for approval can be added"
         if call.brief.direction != "outbound" or call.links.get("return_of"):
             return "only a call placed by a client can be added, not a return call"
-        if call.campaign == campaign_id:
-            return None
-        if call.campaign is not None:
+        if call.campaign not in (None, campaign_id):
             return f"it already belongs to campaign {call.campaign}"
+        # A call already in it is brought up to date: the same lines, never twice.
         brief = call.brief
         brief.may_share = brief.may_share + [item for item in campaign.may_share if item not in brief.may_share]
-        hidden = self.hides_number(call.phone, call.schedule.get("hide_number"))
-        if not hidden and campaigns.VOICEMAIL_CLOSING not in brief.context:
-            brief.context += campaigns.VOICEMAIL_CLOSING
+        if not self.hides_number(call.phone, call.schedule.get("hide_number")):
+            brief.context = campaigns.with_ring_back(brief.context, campaign, self.cfg.owner_name,
+                                                     call.schedule.get("zone") or self.cfg.timezone,
+                                                     self.cfg.callback_number)
         call.campaign = campaign_id
         call.changed()
         return None

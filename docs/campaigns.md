@@ -24,7 +24,7 @@ The example is the 30 November case as it would run now.
 
 1. The MCP client opens a campaign: purpose "a room in Hay for a family of five on the night of 18 January", two questions (is a room free, price per night), and `incoming_share` of "it is for one night".
 2. The owner reads those on the campaign's page and approves it.
-3. The client places seven calls with the campaign's id. The motel doesn't answer. The agent leaves a voicemail ending "You can ring this number back and I'll pick up."
+3. The client places seven calls with the campaign's id. The motel doesn't answer. The agent leaves a voicemail ending "You can ring this number back until Thursday 3 December and I'll pick up." At the visitor centre the person who knows the prices is out, and the agent offers the same thing aloud.
 4. An hour later someone rings from a mobile. The screener answers with the short greeting. The caller says they're from the Nicholas Royal Motel returning a call about a room.
 5. The screener says what the enquiry is about, asks the two questions, and takes the answers. Asked which dates exactly, or who else was rung, it says it doesn't have other details in front of it.
 6. The caller hangs up. The server compares the mobile number with the numbers dialled: no match. It compares "Nicholas Royal Motel" with the seven callee names: one clear match.
@@ -98,11 +98,29 @@ From the MCP client:
 
 1. `open_campaign(name, purpose, days, questions, may_share, incoming_share)`.
 2. The owner approves it on `/campaigns/<id>` with the approval token. The client can't approve it. Until then calls can be placed for it, and incoming callers hear nothing about it. With `CALL_APPROVAL=off` it is live at once.
-3. `place_call(..., campaign_id=...)` for each call. The campaign's `may_share` is added to the call's. Unless caller ID is hidden on the call, the agent ends a voicemail with "You can ring this number back and I'll pick up."
+3. `place_call(..., campaign_id=...)` for each call. The campaign's `may_share` is added to the call's, and unless caller ID is hidden on the call, the agent may offer a ring-back (below).
 4. `get_campaign(campaign_id)` for the calls, their open questions and callbacks.
 5. `close_campaign(campaign_id)`, or it ends by itself after `days`.
 
 One campaign can be open at a time. Two would put two purposes in front of every caller.
+
+### "Call me back on this number"
+
+A person doing this research by phone says it all the time: "That's fine. Could you check with your fleet manager and call me back on this number when you know?" Outside a campaign the agent can't say it, because whoever answered the return call would know nothing about the first one.
+
+On a call placed for a campaign it can. The server adds an instruction to the call's context:
+
+- offer it once, when the person can't answer now and has to check or ask someone, and not when everything has been answered;
+- say it is this same number, the one the call comes from, and give no other. With `CALLBACK_NUMBER` set the agent knows the digits, reads them out if asked, and puts them in a voicemail;
+- say the owner's assistant will pick up, and that they only need to say which business they are from and that they are returning the call. The business name is what the match is made on when they ring from another phone;
+- say until when: the campaign's last day, as "Saturday 12 December". A campaign that closes before nine in the morning is announced as ending the day before;
+- a voicemail message ends with the same offer in one sentence.
+
+A call with caller ID hidden doesn't get the instruction: nobody can ring back a number they can't see. A call outside a campaign never gets it.
+
+The text is the server's, not the client's, so it reads the same on every call and the date is always the campaign's own.
+
+The agent can't find out its own number. What a callee's phone shows is decided by the phone provider, not by what the PBX sends, so neither `CALLER_ID` nor ARI is a reliable source. `CALLBACK_NUMBER` is where you write the number as people see it. Without it the agent says "this number" and relies on the callee's phone having shown it, and a voicemail carries no digits, which is weaker: the person listening later may not have the call log in front of them.
 
 ### Writing the three public fields
 
@@ -118,7 +136,7 @@ Keep the questions few and answerable by any of the businesses rung: availabilit
 
 Calls that were scheduled without a campaign go in with `add_to_campaign(campaign_id, call_ids)`, as long as they haven't been dialled. Each then counts as placed for the campaign and gets its `may_share`.
 
-That needs the campaign approved first, because the share list goes into calls the owner may have approved already. A call that has been dialled can't be added, and neither can an incoming call or a return call. To have a finished call in a campaign, place it again with `campaign_id`.
+That needs the campaign approved first, because the share list goes into calls the owner may have approved already. Adding a call that is already in the campaign changes nothing except to bring its ring-back instruction up to date, for instance after the campaign's dates changed. A call that has been dialled can't be added, and neither can an incoming call or a return call. To have a finished call in a campaign, place it again with `campaign_id`.
 
 ### A client that doesn't see the tools
 
@@ -137,6 +155,7 @@ A proposed return call appears like any other call waiting for approval, with th
 | `.env` | Default | Meaning |
 | --- | --- | --- |
 | `CALLBACKS` | `on` | `off`: campaigns still inform the screener, but nothing is matched and no return call is proposed |
+| `CALLBACK_NUMBER` | empty | Your number as a callee's phone shows it, e.g. `02 5550 0199`. Used when the agent offers a ring-back. Empty: it says "this number" |
 | `CAMPAIGN_MAX_DAYS` | `14` | Longest window `open_campaign` accepts |
 | `CALLBACK_THRESHOLD` | `0.72` | How alike a named organisation and a callee must be, 0 to 1 |
 | `CALLBACK_MARGIN` | `0.12` | How far the best match must lead the second |

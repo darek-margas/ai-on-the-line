@@ -18,10 +18,12 @@ decide anything.
 
 import re
 import time
+from datetime import datetime, timedelta
 import uuid
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .dialing import DialRules, number_identity, number_is_type
 from .dialog import Brief, is_real_answer
@@ -298,8 +300,45 @@ def returns_allowed(original: dict[str, Any], recent: list[dict[str, Any]], call
     return None
 
 
-VOICEMAIL_CLOSING = ('\n\nIf you leave a voicemail message, end it with: "You can ring this number back and I\'ll '
-                     'pick up." Give no other number.')
+# What calls placed before 5 December 2026 carried; replaced when such a call is touched again.
+OLD_VOICEMAIL_CLOSING = ('\n\nIf you leave a voicemail message, end it with: "You can ring this number back and I\'ll '
+                         'pick up." Give no other number.')
+
+RING_BACK_MARK = "\n\nRinging back: "
+RING_BACK = RING_BACK_MARK + (
+    "if they can't answer now and have to check something or ask someone, offer once that they ring back on this "
+    "same number, the one this call comes from{number}, any time until {until}. Say that {owner}'s assistant will "
+    "pick up, and that they only need to say which business they are from and that they are returning this call. "
+    "Don't offer it when they have answered everything, and give no other number. If you leave a voicemail "
+    'message, end it with the same offer in one sentence: "You can ring this number back{number_said} until '
+    '{until} and I\'ll pick up."')
+NUMBER = " ({number}; say it only if they ask or are writing it down, slowly, in groups of digits)"
+
+
+def until_spoken(closes: float, zone: str) -> str:
+    """The last day a callback is still taken, as said aloud: "Saturday 12
+    December". A campaign that closes early in the morning ends, for a caller,
+    the evening before."""
+    last = datetime.fromtimestamp(closes, ZoneInfo(zone))
+    if last.hour < 9:
+        last -= timedelta(days=1)
+    return f"{last.strftime('%A')} {last.day} {last.strftime('%B')}"
+
+
+def with_ring_back(context: str, campaign: Campaign, owner: str, zone: str, number: str = "") -> str:
+    """A campaign call's context with the offer to ring back in it, once. Only
+    for calls that show our number: nobody can ring back a number they can't see.
+    number: ours as the callee sees it (CALLBACK_NUMBER), if the server was told.
+    The PBX can't say what it is: the provider decides what is shown. Without
+    it the agent says "this number" and relies on their phone showing it; a
+    voicemail then has no number in it."""
+    context = (context or "").replace(OLD_VOICEMAIL_CLOSING, "")
+    if RING_BACK_MARK in context:
+        context = context[:context.index(RING_BACK_MARK)]  # the campaign's last day may have changed
+    number = " ".join((number or "").split())
+    return context + RING_BACK.format(until=until_spoken(campaign.closes, zone), owner=owner,
+                                      number=NUMBER.format(number=number) if number else "",
+                                      number_said=f", {number}," if number else "")
 
 
 def from_row(row: dict[str, Any]) -> Campaign:

@@ -137,6 +137,7 @@ class Config:
     callback_margin: float = 0.12
     callback_aliases: dict = None  # as Whisper hears a name -> as it is written
     callback_never: tuple = None  # organisations that never get a return call; None: the built-in list
+    callback_number: str = ""  # our number as a callee sees it, for "ring me back on ..."; empty: "this number"
     callback_never_types: tuple = ("shared_cost", "toll_free", "premium")
     callback_returns_per_call: int = 1
     callback_returns_per_day: int = 5
@@ -212,6 +213,7 @@ class Config:
             callback_margin=float(_env("CALLBACK_MARGIN", "0.12")),
             callback_aliases=_pairs(_env("CALLBACK_NAME_ALIASES", "")),
             callback_never=_names(_env("CALLBACK_NEVER", "")),
+            callback_number=_env("CALLBACK_NUMBER", "").strip(),
             callback_never_types=tuple(_names(_env("CALLBACK_NEVER_NUMBER_TYPES", "shared_cost,toll_free,premium")) or ()),
             callback_returns_per_call=int(_env("CALLBACK_RETURNS_PER_CALL", "1")),
             callback_returns_per_day=int(_env("CALLBACK_RETURNS_PER_DAY", "5")),

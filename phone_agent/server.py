@@ -452,7 +452,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
     async def add_to_campaign(campaign_id: str, call_ids: list[str]) -> dict:
         """Add calls that were placed without a campaign to one, before they are dialled. Each must still be
         scheduled or waiting for approval; the campaign must be open and approved. The call then counts as placed
-        for the campaign: it gets the campaign's may_share, and someone who rings back can be matched to it.
+        for the campaign: it gets the campaign's may_share and may offer the callee to ring back on this number until
+        the campaign closes, and someone who rings back can be matched to it. Adding a call again is harmless.
         A call that has been dialled can't be added: place it again with campaign_id if it needs repeating."""
         added, refused = [], {}
         for call_id in call_ids[:50]:

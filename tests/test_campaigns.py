@@ -243,6 +243,12 @@ async def test_call_for_a_campaign_gets_its_share_list_and_the_voicemail_closing
     assert call.campaign == campaign.id and call.to_row()["campaign"] == campaign.id
     assert call.brief.may_share == ["five people", "arriving about 6 pm"]
     assert "ring this number back" in call.brief.context
+    # The offer to ring back: this same number, who picks up, what to say, and until when.
+    until = campaigns.until_spoken(campaign.closes, manager.cfg.timezone)
+    assert f"any time until {until}" in call.brief.context and "this same number" in call.brief.context
+    assert "Alex's assistant will pick up" in call.brief.context and "which business they are from" in call.brief.context
+    plain = manager.start_call(MOTEL, dataclasses.replace(brief, context="", may_share=[]))
+    assert "Ringing back" not in plain.brief.context  # only calls of a campaign carry it
     assert manager.db.get_call(call.id)["campaign"] == campaign.id
     manager.close_campaign(campaign.id)
     with pytest.raises(ValueError, match="isn't open"):
@@ -268,6 +274,11 @@ async def test_scheduled_call_can_be_added_to_an_approved_campaign(tmp_path):
     assert manager.add_to_campaign(waiting.id, call.id) is None  # twice changes nothing
     assert call.brief.may_share == ["five people", "arriving about 6 pm"]
     assert call.brief.context.count("ring this number back") == 1
+    # A call attached before the offer existed is brought up to date by adding it again.
+    call.brief.context = "Family trip." + campaigns.OLD_VOICEMAIL_CLOSING
+    assert manager.add_to_campaign(waiting.id, call.id) is None
+    assert call.brief.context.startswith("Family trip.\n\nRinging back: ")
+    assert "end it with:" not in call.brief.context and call.brief.context.count("Ringing back") == 1
     stored = manager.db.get_call(call.id)
     assert stored["campaign"] == waiting.id and stored["brief"]["may_share"] == call.brief.may_share
     assert [c["id"] for c in manager.campaign_calls(waiting.id)] == [call.id]
@@ -280,6 +291,34 @@ async def test_scheduled_call_can_be_added_to_an_approved_campaign(tmp_path):
     assert other.campaign is None
     for c in (call, other):
         await manager.cancel(c.id)
+
+
+@pytest.mark.asyncio
+async def test_ring_back_offer_names_our_number_only_when_the_server_knows_it(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    without = campaigns.with_ring_back("Family trip.", campaign, "Alex", "Australia/Sydney")
+    assert "comes from, any time until" in without and 'ring this number back until' in without
+    named = campaigns.with_ring_back(without, campaign, "Alex", "Australia/Sydney", " 02  5550 0999 ")
+    assert named.count("Ringing back") == 1 and named.startswith("Family trip.")
+    assert "comes from (02 5550 0999; say it only if they ask" in named
+    assert '"You can ring this number back, 02 5550 0999, until' in named
+
+    told = manager_for(tmp_path / "told", callback_number="02 5550 0999")
+    brief = Brief(goal="g", callee="Motel", opening_line="Hi, I'm Alex's assistant.", questions={"q": "q?"})
+    call = told.start_call(MOTEL, brief, campaign=open_one(told).id)
+    assert "02 5550 0999" in call.brief.context
+
+
+def test_last_day_for_ringing_back_as_it_is_said():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = "Australia/Sydney"
+    afternoon = datetime(2026, 12, 12, 13, 48, tzinfo=ZoneInfo(zone)).timestamp()
+    assert campaigns.until_spoken(afternoon, zone) == "Saturday 12 December"
+    early = datetime(2026, 12, 12, 6, 0, tzinfo=ZoneInfo(zone)).timestamp()
+    assert campaigns.until_spoken(early, zone) == "Friday 11 December"  # nobody rings at six to beat a deadline
 
 
 # ---- an incoming call that returns one ----
