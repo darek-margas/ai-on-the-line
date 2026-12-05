@@ -76,10 +76,13 @@ class Database:
 
     def fail_unfinished_calls(self) -> None:
         """At service start: calls that were live when it stopped can't be resumed.
-        Calls still waiting for approval or their time are picked up again."""
+        Calls still waiting for approval or their time are picked up again, and
+        so is one that was waiting for a free line: it is "queued" until the
+        moment it dials, so it never rang anyone."""
+        self.conn.execute("UPDATE calls SET status = 'scheduled' WHERE status = 'queued'")
         self.conn.execute(
             "UPDATE calls SET status = 'failed', error = 'service restarted' "
-            "WHERE status IN ('queued', 'dialing', 'ringing', 'connected')"
+            "WHERE status IN ('dialing', 'ringing', 'connected')"
         )
         self.conn.commit()
 

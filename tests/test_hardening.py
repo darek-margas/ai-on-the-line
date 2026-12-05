@@ -295,3 +295,15 @@ def test_calling_hours_clean_up_the_number_like_the_dialler(tmp_path):
     night = datetime(2026, 11, 26, 23, 0, tzinfo=ZoneInfo("Australia/Sydney")).timestamp()
     assert calls_mod.normalize_number("7.123", cfg.dial_rules) == "7123"
     assert manager.hours_error("7.123", "Australia/Sydney", False, night) is None
+
+
+def test_a_number_with_words_or_foreign_digits_is_refused_not_trimmed():
+    from phone_agent.dialing import DialRules, is_extension, normalize_number
+
+    rules = DialRules()
+    for text in ("13 CABS", "1800 FLIGHTS", "02 5550 1234 ext 78", "02 5550 1234 x7", "9\u0661\u0661", "91\uff11"):
+        with pytest.raises(ValueError):
+            normalize_number(text, rules)
+        assert not is_extension(text, rules), text
+    assert normalize_number("(02) 5550-1234", rules) == normalize_number("02 5550 1234", rules)
+    assert normalize_number("+61 2 5550 1234", rules)

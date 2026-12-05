@@ -350,7 +350,8 @@ for ctx in phone-agent phone-agent-hidden phone-agent-inbound; do
     fi
 done
 
-AGENT_IP=$(getent hosts "$AGENT_HOST" | awk '{print $1}' | head -1)
+# IPv4: the AMI permit line below has an IPv4 mask, and so does the address read from "ip route".
+AGENT_IP=$(getent ahostsv4 "$AGENT_HOST" | awk '{print $1; exit}')
 [ -n "$AGENT_IP" ] || AGENT_IP=$AGENT_HOST
 ARI_PASS=$(saved ARI_PASSWORD); [ -n "$ARI_PASS" ] || ARI_PASS=$(newpass)
 AMI_PASS=$(saved AMI_PASSWORD); [ -n "$AMI_PASS" ] || AMI_PASS=$(newpass)
@@ -493,7 +494,9 @@ sed "s|@TOKEN@|$(urlencode "$TOKEN")|" <<'EOF'
  same => n,Set(CURLOPT(conntimeout)=3)
  same => n,Set(CURLOPT(httptimeout)=10)
  same => n,Set(AGENT_REPLY=${CURL(${PHONE_AGENT_URL}/inbound,token=@TOKEN@&uuid=${AGENT_UUID}&profile=${AGENT_PROFILE}&caller=${URIENCODE(${CALLERID(num)})}&diverted=${URIENCODE(${AGENT_DIVERTED})})})
- same => n,GotoIf($["${AGENT_REPLY}" != "ok"]?unavailable)
+; Only the letters of the reply are compared: a quote mark in it (a proxy's error
+; page, say) would break the expression, and a broken expression lets the call through.
+ same => n,GotoIf($["${FILTER(a-z,${AGENT_REPLY})}" != "ok"]?unavailable)
  same => n,Set(CDR(userfield)=phone-agent-in:${AGENT_UUID})
  same => n,Set(AGENT_RECDIR=/var/spool/asterisk/monitor/${STRFTIME(${EPOCH},,%Y/%m/%d)})
  same => n,Set(AGENT_RECNAME=agent-in-${FILTER(0-9A-Za-z,${CALLERID(num)})}-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${AGENT_UUID}.wav)

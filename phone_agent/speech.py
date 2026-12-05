@@ -52,6 +52,10 @@ class Speech:
         self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
         self._cache_bytes = 0
 
+    def spoken(self, text: str) -> str:
+        """The text as it is sent to the voice."""
+        return self._spoken(text)
+
     def _spoken(self, text: str) -> str:
         if self.rewrite is not None:
             text = self.rewrite(text)

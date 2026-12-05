@@ -249,12 +249,15 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
 
 # ---- the return call ----
 
-def what_they_said(answers: dict[str, str]) -> dict[str, str]:
+def what_they_said(answers: dict[str, str], questions=()) -> dict[str, str]:
     """The parts of the screener's record that travel: fixed fields and the
-    campaign's own questions, placeholders dropped."""
+    campaign's own questions, placeholders dropped. questions: the campaign's
+    question names; a "campaign_..." field it never asked is not carried, since
+    the name of a field is the model's to write and a caller can talk to it."""
+    carried = set(CARRIED) | {CAMPAIGN_PREFIX + name for name in questions or ()}
     said = {}
     for name, value in (answers or {}).items():
-        if (name in CARRIED or name.startswith(CAMPAIGN_PREFIX)) and isinstance(value, str) and is_real_answer(value):
+        if name in carried and isinstance(value, str) and is_real_answer(value):
             said[name] = value.strip()[:500]
     return said
 
@@ -282,7 +285,12 @@ def return_brief(original: dict[str, Any], said: dict[str, str], owner: str) -> 
         return None
     brief = dict(original["brief"])
     brief["questions"] = remaining
-    brief["context"] = (brief.get("context") or "") + RETURNING.format(owner=owner)
+    context = brief.get("context") or ""
+    if RING_BACK_MARK in context:
+        # with_ring_back() cuts at its own section and writes it again: what is
+        # added here has to sit before it, or it is cut with it.
+        context = context[:context.index(RING_BACK_MARK)]
+    brief["context"] = context + RETURNING.format(owner=owner)
     brief["caller_said"] = {name.removeprefix(CAMPAIGN_PREFIX): value for name, value in said.items()}
     brief["direction"] = "outbound"
     return Brief(**brief)

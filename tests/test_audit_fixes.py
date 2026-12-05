@@ -289,6 +289,21 @@ def test_inbound_takes_its_token_in_the_form_body(tmp_path):
     other = {"uuid": str(uuid.uuid4()), "caller": "0491570156"}
     assert client.post("/inbound", data=other, headers={"Authorization": "Bearer api"}).status_code in (200, 409)
     assert client.post("/calls/x/approve", data={"token": "approve-me"}).status_code == 401
+    # Read before the token is checked: no more than a form's worth, and bytes that aren't text don't crash it.
+    assert client.post("/inbound", content=b"x=" + b"a" * 100_000).status_code == 413
+    assert client.post("/inbound", content=b"token=\xff\xfe").status_code == 401
+
+
+def test_yes_no_settings_take_the_usual_words_and_refuse_the_rest(monkeypatch):
+    from phone_agent.config import _bool
+
+    for word, value in (("true", True), (" Yes ", True), ("on", True), ("1", True),
+                        ("false", False), ("NO", False), ("off", False), ("0", False), ("", True), ("  ", True)):
+        monkeypatch.setenv("SCREENER_RECORDING_NOTICE", word)
+        assert _bool("SCREENER_RECORDING_NOTICE", True) is value, word
+    monkeypatch.setenv("SCREENER_RECORDING_NOTICE", "maybe")
+    with pytest.raises(RuntimeError, match="SCREENER_RECORDING_NOTICE must be true or false"):
+        _bool("SCREENER_RECORDING_NOTICE", True)
 
 
 def test_inbound_cannot_replace_an_ended_call(tmp_path):
@@ -366,3 +381,40 @@ async def test_stopping_the_conversation_takes_the_model_turn_with_it(tmp_path):
         await turn
     await asyncio.sleep(1.3)
     assert finished == []
+
+
+def test_hold_time_given_back_is_bounded_and_never_on_an_incoming_call(tmp_path):
+    session = make_session(tmp_path)
+    session.max_hold_seconds = 100
+    session._held_seconds = 40.0
+    assert session._hold_credit() == 40.0
+    session._held_seconds = 5000.0  # "one moment", again and again
+    assert session._hold_credit() == 100.0
+    session.call.brief = dataclasses.replace(session.call.brief, direction="inbound")
+    assert session._hold_credit() == 0.0
+
+
+def test_half_a_sample_is_carried_to_the_next_audio_message(tmp_path):
+    from phone_agent import audiosocket as ass
+
+    session = make_session(tmp_path)
+    kind = ass.RATE_KINDS[session.rate]
+    whole = bytes(range(8))
+    assert session._to_session_rate(kind, whole[:3]) == whole[:2]
+    assert session._to_session_rate(kind, whole[3:]) == whole[2:]  # still aligned
+    other = ass.RATE_KINDS[8000 if session.rate != 8000 else 16000]
+    session._to_session_rate(other, b"\x01\x02\x03")  # resampled: an odd length used to raise
+
+
+def test_echo_is_recognised_in_the_words_the_voice_said(tmp_path):
+    from phone_agent import campaigns
+    from phone_agent.session import is_echo
+    from phone_agent.speech import Speech
+
+    own = campaigns.OwnNumber("02 5550 0199")
+    speech = Speech(("stt", 1), ("tts", 1), "en", "voice", rewrite=own.read_out)
+    session = make_session(tmp_path, speech=speech)
+    line = "You can ring back on 02 5550 0199."
+    heard = "you can ring back on zero two five five five zero zero one nine nine"
+    assert not is_echo(heard, line) and is_echo(heard, session._as_spoken(line))
+    assert make_session(tmp_path / "plain")._as_spoken(line) == line  # a stand-in voice has no respelling

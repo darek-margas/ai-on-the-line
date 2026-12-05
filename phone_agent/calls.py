@@ -440,7 +440,7 @@ class CallManager:
             log.info("call %s: no call in campaign %s matches it", row["id"], campaign.id[:8])
             return {"matched": None, "why": "no match"}
         original = match.call
-        said = campaigns.what_they_said(answers)
+        said = campaigns.what_they_said(answers, campaign.questions)
         self._link(row["id"], lambda links: links.update(
             callback_of=original["id"], match=match.how, score=match.score))
         self._link(original["id"], lambda links: links.setdefault("callbacks", []).append(
@@ -466,7 +466,7 @@ class CallManager:
         try:
             caller = number_identity(row["phone"], self.cfg.dial_rules)
         except ValueError:
-            caller = None  # withheld, or not a number we would dial
+            caller = "withheld"  # or not a number we would dial: one shared count, not none
         limit = campaigns.returns_allowed(original, self.db.calls_since(time.time() - 86400), caller, settings)
         if limit:
             log.info("call %s: no return call proposed: %s", row["id"], limit)
@@ -543,7 +543,9 @@ class CallManager:
         for row in rows:
             call = CallState(id=row["id"], phone=row["phone"], brief=Brief(**row["brief"]), owner=self.cfg.owner_name,
                              db=self.db, created=row["created"], status=row["status"], schedule=row["schedule"] or {},
-                             campaign=row.get("campaign"), links=row.get("links") or {})
+                             campaign=row.get("campaign"), links=row.get("links") or {},
+                             # What earlier attempts left: the next save writes the whole row.
+                             notes=row.get("notes") or [], error=row.get("error"))
             self.calls[call.id] = call
             self._spawn(call)
         return len(rows)
@@ -945,7 +947,7 @@ class CallManager:
             except TimeoutError:
                 if not await self.ari.channel_exists(call.channel_id):
                     return call.connected.is_set()
-        return False
+        return call.connected.is_set()  # it may have connected during that last look
 
     async def handle_audiosocket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

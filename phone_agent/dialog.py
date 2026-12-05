@@ -479,7 +479,7 @@ class Dialog:
         soon as it has streamed in; the Turn then has spoken=True."""
         inbound = brief.direction == "inbound"
         system = (INBOUND_SYSTEM_PROMPT if inbound else SYSTEM_PROMPT).format(
-            owner=self.owner, must_not="; ".join(brief.must_not),
+            owner=self.owner, must_not="; ".join(" ".join(str(item).split()) for item in brief.must_not),
             recording=RECORDING_RULE.format(owner=self.owner) if brief.recording_notice else "",
             name_rule=name_rule(self.agent_name, self.owner),
         )
@@ -491,8 +491,9 @@ class Dialog:
             may_share="; ".join(i for i in brief.may_share if not HELD_BACK.search(i)) or "(nothing beyond the goal)",
             held_back="; ".join(i for i in brief.may_share if HELD_BACK.search(i)) or "(nothing)",
             questions="\n".join(f"- {name}: {desc}" for name, desc in brief.questions.items()),
-            answers="\n".join(f"- {k}: {v}" for k, v in answers.items()) or "(none yet)",
-            notes="\n".join(f"- {n}" for n in notes or []) or "(none)",
+            # One line each: these come from what the other side said.
+            answers="\n".join(f"- {k}: {' '.join(str(v).split())}" for k, v in answers.items()) or "(none yet)",
+            notes="\n".join(f"- {' '.join(str(n).split())}" for n in notes or []) or "(none)",
             **({} if inbound else {"caller_said": render_caller_said(brief, self.owner)}),
             transcript=render_transcript(transcript, "Caller" if inbound else "Callee"),
             event=event,

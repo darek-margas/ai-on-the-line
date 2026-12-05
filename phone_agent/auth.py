@@ -38,10 +38,15 @@ class TokenAuth:
             return True
         return bool(value) and hmac.compare_digest(value.encode(), self.token)
 
-    def _presented(self, headers: dict[bytes, bytes]) -> str | None:
+    @staticmethod
+    def _bearer(headers: dict[bytes, bytes]) -> str | None:
         scheme, _, value = headers.get(b"authorization", b"").decode(errors="replace").partition(" ")
-        if scheme.lower() == "bearer" and value:
-            return value.strip()
+        return value.strip() if scheme.lower() == "bearer" and value.strip() else None
+
+    def _presented(self, headers: dict[bytes, bytes]) -> str | None:
+        bearer = self._bearer(headers)
+        if bearer:
+            return bearer
         cookie = SimpleCookie(headers.get(b"cookie", b"").decode(errors="replace"))
         return cookie[COOKIE].value if COOKIE in cookie else None
 
@@ -55,11 +60,14 @@ class TokenAuth:
         if path == "/logout":  # forget the cookie, e.g. to switch between the two tokens
             return await _respond(send, 303, b"", [(b"location", b"/login"),
                                                    (b"set-cookie", f"{COOKIE}=; Path=/; HttpOnly; Max-Age=0".encode())])
-        if (scope["method"] not in ("GET", "HEAD", "OPTIONS") and b"authorization" not in headers
-                and b"cookie" in headers and _cross_site(headers)):
+        if (scope["method"] not in ("GET", "HEAD", "OPTIONS") and not self._bearer(headers)
+                and _cross_site(headers)):
             # The cookie is sent by the browser on its own, so a page somewhere else
             # could post "approve" with it. SameSite stops other sites; this also stops
             # another service on the same host, which counts as the same site.
+            # Only a Bearer token is exempt: a page can't add one, but a browser adds
+            # "Authorization: Basic" for a proxy by itself. With no token set there is
+            # no cookie either, and any page the owner visits could post a call.
             log.warning("Refused %s %s: sent from another site (%s)", scope["method"], path,
                         headers.get(b"origin", b"no Origin").decode(errors="replace"))
             return await _respond(send, 403, b"This form was sent from another site. Open the page here and try again.",

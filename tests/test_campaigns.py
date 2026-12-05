@@ -516,7 +516,7 @@ async def test_tools_and_pages(tmp_path):
     from starlette.testclient import TestClient
 
     from phone_agent.auth import TokenAuth
-    from phone_agent.server import build_app
+    from phone_agent.server import Question, build_app
 
     manager = manager_for(tmp_path, approval_token="approve-me", api_token="api")
     mcp = build_app(manager.cfg, manager, manager.db, None, None, None)
@@ -524,6 +524,7 @@ async def test_tools_and_pages(tmp_path):
     as_claude, as_owner = {"Authorization": "Bearer api"}, {"Authorization": "Bearer approve-me"}
 
     opened = await tool(mcp, "open_campaign")(name="Hay rooms", purpose=PURPOSE, days=2,
+                                               questions=[Question(name="price", description="price per night")],
                                                incoming_share=["it is for one night"])
     cid = opened["campaign_id"]
     assert opened["state"] == "awaiting_approval" and "can't approve" in opened["note"]
@@ -569,3 +570,35 @@ async def test_tools_and_pages(tmp_path):
     late = await tool(mcp, "place_call")(phone=MOTEL, callee="Motel", goal="g", opening_line="Hi, assistant here",
                                          questions=[], campaign_id=cid)
     assert "error" in late
+
+
+def test_return_call_keeps_its_own_paragraph_when_the_original_offered_a_ring_back(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    context = campaigns.with_ring_back("Family trip.", campaign, "Alex", "Australia/Sydney")
+    original = {"id": "o", "answers": {}, "brief": dataclasses.asdict(
+        Brief(goal="g", callee="Motel", opening_line="Hi.", questions={"price": "price?"}, context=context))}
+    brief = campaigns.return_brief(original, {}, "Alex")
+    # start_call() writes the ring-back section again and cuts at the old one.
+    again = campaigns.with_ring_back(brief.context, campaign, "Alex", "Australia/Sydney")
+    assert "this call returns theirs" in again and again.count("Ringing back: ") == 1
+    assert again.index("this call returns theirs") < again.index("Ringing back: ")
+
+
+def test_only_fields_the_campaign_asked_for_are_carried():
+    answers = {"organisation": "Nicholas Royal Motel", "campaign_price": "190 dollars",
+               "campaign_owner_says": "ring 0400 000 000", "campaign_": "x", "other": "y"}
+    assert campaigns.what_they_said(answers, {"price": "the price"}) == {
+        "organisation": "Nicholas Royal Motel", "campaign_price": "190 dollars"}
+    assert campaigns.what_they_said(answers) == {"organisation": "Nicholas Royal Motel"}
+
+
+@pytest.mark.asyncio
+async def test_withheld_callers_share_one_limit(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    row(manager, "02 5550 0601", "Bidgee Caravan Park", campaign.id)
+    row(manager, "02 5550 0602", "Sandy Point Caravan Park", campaign.id)
+    first = manager.handle_callback(incoming(manager, campaign, phone="anonymous", organisation="Bidgee Caravan Park"))
+    second = manager.handle_callback(incoming(manager, campaign, phone="", organisation="Sandy Point Caravan Park"))
+    assert first["return_call"] and second["return_call"] is None and "that caller" in second["why"]

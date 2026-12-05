@@ -27,6 +27,27 @@ def _env(name: str, default: str | None = None) -> str:
     return value
 
 
+def _audio_rate(value: str) -> int:
+    """The rates both AudioSocket and the speech detector take. Another one used
+    to start fine and end every call at its first frame, filed as a hang-up."""
+    if value.strip() not in ("8000", "16000", "32000", "48000"):
+        raise RuntimeError(f"AUDIO_RATE must be 8000, 16000, 32000 or 48000, not {value!r}")
+    return int(value)
+
+
+def _bool(name: str, default: bool) -> bool:
+    """A yes/no setting. Anything that isn't clearly one or the other stops the
+    start: "yes" read as off once meant callers weren't told they were recorded."""
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    if value in ("true", "yes", "on", "1"):
+        return True
+    if value in ("false", "no", "off", "0"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, not {os.environ[name]!r}")
+
+
 def _host_port(value: str, default_port: int) -> tuple[str, int]:
     host, _, port = value.partition(":")
     return host, int(port or default_port)
@@ -157,7 +178,7 @@ class Config:
             http_port=int(_env("HTTP_PORT", "8090")),
             audiosocket_bind=_host_port(_env("AUDIOSOCKET_BIND", "0.0.0.0:9092"), 9092),
             audiosocket_advertise=_env("AUDIOSOCKET_ADVERTISE"),
-            audio_rate=int(_env("AUDIO_RATE", "16000")),
+            audio_rate=_audio_rate(_env("AUDIO_RATE", "16000")),
             ari_url=_env("ARI_URL").rstrip("/"),
             ari_user=_env("ARI_USER"),
             ari_password=_env("ARI_PASSWORD"),
@@ -184,7 +205,7 @@ class Config:
             max_concurrent_calls=int(_env("MAX_CONCURRENT_CALLS", "1")),
             max_call_seconds=int(_env("MAX_CALL_SECONDS", "480")),
             hold_timeout_seconds=int(_env("HOLD_TIMEOUT_SECONDS", "240")),
-            barge_in=_env("BARGE_IN", "true").lower() == "true",
+            barge_in=_bool("BARGE_IN", True),
             recordings_dir=_env("RECORDINGS_DIR", ""),
             api_token=_env("API_TOKEN", "").strip(),
             max_inbound_calls=int(_env("MAX_INBOUND_CALLS", "1")),
@@ -192,10 +213,10 @@ class Config:
             owner_pronouns=_env("OWNER_PRONOUNS", "they"),
             owner_bio=_env("OWNER_BIO", ""),
             agent_name=_env("AGENT_NAME", "Jenny").strip(),
-            export_spoken_credit=_env("EXPORT_SPOKEN_CREDIT", "true").lower() == "true",
+            export_spoken_credit=_bool("EXPORT_SPOKEN_CREDIT", True),
             credit_voice=_env("CREDIT_VOICE", "Jenny (Dioco)"),
-            screener_recording_notice=_env("SCREENER_RECORDING_NOTICE", "true").lower() == "true",
-            recording_notice=_env("RECORDING_NOTICE", "false").lower() == "true",
+            screener_recording_notice=_bool("SCREENER_RECORDING_NOTICE", True),
+            recording_notice=_bool("RECORDING_NOTICE", False),
             dial_rules=_dial_rules(),
             dial_hidden_endpoint=_hidden_endpoint(),
             inbound_dialog_llm=_env("INBOUND_DIALOG_LLM", "").strip(),
@@ -207,7 +228,7 @@ class Config:
             email_calls=_email_calls(),
             email_max_mb=float(_env("EMAIL_MAX_MB", "15")),
             leveller=_env("LEVELLER", "aotl-level").strip(),
-            callbacks=_env("CALLBACKS", "on").strip().lower() not in ("off", "false", "no", "0"),
+            callbacks=_bool("CALLBACKS", True),
             campaign_max_days=int(_env("CAMPAIGN_MAX_DAYS", "14")),
             callback_threshold=float(_env("CALLBACK_THRESHOLD", "0.72")),
             callback_margin=float(_env("CALLBACK_MARGIN", "0.12")),
@@ -290,7 +311,7 @@ def _dial_rules() -> DialRules:
     rules = DialRules(
         country=_env("DIAL_COUNTRY", defaults.country).strip().upper(),
         allow=allow,
-        allow_international=_env("DIAL_INTERNATIONAL", "false").lower() == "true",
+        allow_international=_bool("DIAL_INTERNATIONAL", False),
         local_area_code=_env("DIAL_LOCAL_AREA_CODE", "").strip(),
         extensions=_env("DIAL_EXTENSIONS", defaults.extensions).strip(),
         allow_pattern=_env("DIAL_ALLOW_PATTERN", "").strip(),

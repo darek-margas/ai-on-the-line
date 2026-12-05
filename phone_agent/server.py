@@ -387,7 +387,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                      "status": call["status"], "outcome": call["outcome"], "page": f"{base_url}/calls/{call['id']}"}
             if (call.get("brief") or {}).get("direction") == "inbound":
                 if not links.get("callback_of"):  # matched ones are listed under their call
-                    entry["said"] = campaigns.what_they_said(call.get("answers") or {})
+                    entry["said"] = campaigns.what_they_said(call.get("answers") or {}, campaign.questions)
                     incoming.append(entry)
                 continue
             entry["open_questions"] = sorted(campaigns.open_questions(call)) if call["status"] in FINAL_STATUSES else None
@@ -446,6 +446,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
     @mcp.tool(annotations=reads)
     async def list_campaigns(limit: int = 10) -> list[dict]:
         """Recent campaigns, newest first (without their calls)."""
+        limit = max(1, min(int(limit), 100))  # a negative limit means "all" to SQLite
         return [campaign_report(campaigns.from_row(row), calls=False) for row in db.campaigns(limit)]
 
     @mcp.tool(annotations=changes)
@@ -557,7 +558,15 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
     async def inbound(request: Request) -> Response:
         """Called by the dialplan (CURL) before it hands us an incoming call.
         Replies "ok", or an error so the dialplan can send the call elsewhere."""
-        form = parse_qs((await request.body()).decode(), keep_blank_values=True)
+        # Read before the token is known, so no more than the form can be.
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > INBOUND_BODY_MAX:
+                log.warning("Refused POST /inbound: body over %d bytes", INBOUND_BODY_MAX)
+                return Response("too much sent", status_code=413, media_type="text/plain",
+                                headers={"connection": "close"})
+        form = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
         get = lambda key: form.get(key, [""])[0].strip()
         token_check = request.scope.get("state", {}).get("token_check")
         if token_check and not token_check(get("token")):
@@ -565,7 +574,10 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             # Plain words: the dialplan compares this reply as a quoted string.
             return Response("wrong token", status_code=401, media_type="text/plain")
         try:
-            call = await manager.register_inbound(get("uuid"), get("caller"), get("diverted"), get("profile") or "screener")
+            # The caller chooses their caller ID, and it ends up in the screener's prompt.
+            number = lambda key: re.sub(r"[^0-9A-Za-z+ ]", "", get(key))[:32]
+            call = await manager.register_inbound(get("uuid"), number("caller"), number("diverted"),
+                                                  get("profile") or "screener")
         except (ValueError, RuntimeError) as exc:
             log.warning("inbound call refused: %s", exc)
             return Response(str(exc), status_code=409, media_type="text/plain")
@@ -787,8 +799,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             f"<h1>{direction_icon(call)} {esc(call['callee'] or '')}</h1>"
             f"<p class='meta'>{badge(call)} <span>{esc(call['phone'])}</span> <span>{started}</span>"
             f"{f'<span>{duration(call)}</span>' if duration(call) else ''}</p>"
-            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}{approval}{audio}{related}"
-            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}{approval}{audio}{tries}"
+            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}{approval}{audio}{related}{tries}"
             f"<h2>Goal</h2><p>{esc(brief['goal'])}</p>"
             f"<h2>{'What they said' if inbound else 'Answers'}</h2>"
             f"<table class='answers'>{answers or '<tr><td class=muted>none yet</td></tr>'}</table>"
@@ -917,8 +928,11 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             if not error:
                 return RedirectResponse("/approved", status_code=303)
         owner = approver(request)
+        # The list says which numbers dial without asking, so it is the owner's to
+        # see: a client that knew it could send any brief to them unseen.
+        may_see = owner or not cfg.approval_token
         rows = ""
-        for n in db.approved_numbers():
+        for n in db.approved_numbers() if may_see else ():
             origin = f"<a href='/calls/{esc(n['call_id'])}'>call</a>" if n["call_id"] else "added here"
             remove = (
                 "<td><form method='post' class='inline'>"
@@ -929,7 +943,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             rows += (f"<tr><td class='num'>{esc(n['number'])}</td><td>{esc(n['callee'] or '')}</td>"
                      f"<td class='nowrap'>{when(n['added'])}</td>"
                      f"<td>{origin}</td>{remove}</tr>")
-        fixed = ", ".join(esc(n) for n in cfg.approved_numbers)
+        fixed = ", ".join(esc(n) for n in cfg.approved_numbers) if may_see else ""
         mode = {
             "new_numbers": "Calls to these numbers dial without asking. Anything else waits for approval on its page.",
             "all": "CALL_APPROVAL=all: every call waits for approval, so this list isn't used.",
@@ -941,11 +955,12 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             + (f"<p class='error'>{esc(error)}</p>" if error else "")
             + "<div class='scroll'><table><tr><th>Number</th><th>Who</th><th>Approved</th><th>With</th>"
             + ("<th></th>" if owner else "") + "</tr>"
-            + (rows or f"<tr><td colspan=5 class=muted>None yet.</td></tr>") + "</table></div>"
+            + (rows or "<tr><td colspan=5 class=muted>"
+               + ("None yet." if may_see else "Shown to the approval token only.") + "</td></tr>") + "</table></div>"
             + (f"<p class='muted'>Also approved in .env (APPROVED_NUMBERS): {fixed}</p>" if fixed else "")
             + ("<form method='post'><label>Approve a number<input name='add' placeholder='+61 2 5550 1234' required>"
                "</label><button>Add</button></form>" if owner else
-               "<p><a href='/login?next=/approved'>Sign in with the approval token</a> to change this list.</p>")
+               "<p><a href='/login?next=/approved'>Sign in with the approval token</a> to see and change this list.</p>")
         )
         return HTMLResponse(page("Approved numbers", body))
 
@@ -1043,6 +1058,7 @@ FAVICON = (
 )
 SIGN_OUT = False  # set by main() when the pages need a sign-in
 APPROVALS = False  # set by main() when CALL_APPROVAL isn't off
+INBOUND_BODY_MAX = 4096  # /inbound's form: an id, two numbers, a profile and a token
 LIVE = {"queued", "dialing", "ringing", "connected"}
 WAITING = {"awaiting_approval", "scheduled"}
 
@@ -1244,11 +1260,12 @@ async def main() -> None:
     if cfg.stt_keep_warm_seconds:
         log.info("keeping Whisper warm every %d s", cfg.stt_keep_warm_seconds)
         warming = asyncio.create_task(manager.keep_stt_warm(cfg.stt_keep_warm_seconds))  # noqa: F841
-    app = mcp.streamable_http_app(host=cfg.http_host)
+    # Always in front, also with no token set: it then lets everything through
+    # except a form posted from another website.
+    app = TokenAuth(mcp.streamable_http_app(host=cfg.http_host), cfg.api_token, cfg.approval_token)
     if cfg.api_token or cfg.approval_token:
         global SIGN_OUT
         SIGN_OUT = True
-        app = TokenAuth(app, cfg.api_token, cfg.approval_token)
     if not cfg.api_token:
         log.warning("API_TOKEN is not set: anyone who can reach port %s can place calls", cfg.http_port)
     server = uvicorn.Server(uvicorn.Config(app, host=cfg.http_host, port=cfg.http_port, log_level="info"))

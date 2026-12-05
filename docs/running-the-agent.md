@@ -148,7 +148,7 @@ Sign in on the page with the approval token instead of the API token; it opens e
 
 Approving can remember the number (`new_numbers`, the default once the token is set). **Approved** in the page header lists the remembered numbers; signed in with the approval token you can remove one or add a number before any call to it. Extensions and `APPROVED_NUMBERS` never wait. `CALL_APPROVAL=all` asks every time. Nothing approved within `APPROVAL_HOURS` (24) of the call being due is cancelled with outcome `expired`.
 
-`place_call` takes `run_at`, a local time like `2026-11-20 09:30` up to 30 days ahead. The call shows as `scheduled` and dials then; approve it any time before. Calling hours are checked when it's placed and again when it dials. Waiting and scheduled calls survive a restart of the container.
+`place_call` takes `run_at`, a local time like `2026-11-20 09:30` up to 30 days ahead. The call shows as `scheduled` and dials then; approve it any time before. Calling hours are checked when it's placed and again when it dials. Waiting and scheduled calls survive a restart of the container, and so does a call that was waiting for a free line.
 
 ## The web pages
 
@@ -218,7 +218,7 @@ Logs at `LOG_LEVEL=INFO` have timings only. `DEBUG` also logs what was said on e
 - `MAX_CALL_SECONDS` and `INBOUND_MAX_SECONDS`: hard limits per call. Time an outgoing call spends on hold isn't counted, so a long queue doesn't cut the conversation short once someone answers. A call that needs longer can ask for up to 120 minutes with `place_call`'s `max_minutes`; it may then also wait that long in a queue.
 - `DIAL_HIDE_NUMBER_ENDPOINT`, `DIAL_HIDE_NUMBER_FOR`, `DIAL_HIDE_NUMBER_PREFIX`: calls that withhold your caller ID, per call (`place_call`'s `hide_number`) and by default for call-centre number types. Off until one of the first and last is set. See [Which numbers it dials](dialling.md#hiding-your-number).
 - `RECORDING_NOTICE`: on outgoing calls, when their recorded announcement says the call is recorded, the agent answers at once with a pre-rendered "This call is being recorded on our side as well." It's said to their recording only: once a person is on the line it never brings it up, and if they ask whether the call is recorded, it says honestly that it is. `place_call`'s `recording_notice` sets it per call. Leave it off if you don't record calls.
-- `MAX_HOLD_SECONDS` (1800): the longest it stays in a hold queue before giving up.
+- `MAX_HOLD_SECONDS` (1800): the longest it stays in a hold queue before giving up. It is also the most hold time a call gets back in all: holds beyond that count against the call's own limit. An incoming call gets none back.
 - `HOLD_TIMEOUT_SECONDS`: how long a completely silent line is tolerated before it hangs up.
 
 ---

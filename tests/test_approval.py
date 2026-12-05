@@ -199,8 +199,11 @@ def test_approved_numbers_page(tmp_path):
     as_claude = {"Authorization": "Bearer api"}
     as_owner = {"Authorization": "Bearer approve-me"}
 
+    # The list tells a client which numbers dial unseen, so only the owner gets it.
     page = client.get("/approved", headers=as_claude)
-    assert "0255500000" in page.text and "Remove" not in page.text
+    assert "0255500000" not in page.text and "Riverside Motel" not in page.text and "Remove" not in page.text
+    page = client.get("/approved", headers=as_owner)
+    assert "0255500000" in page.text and "Remove" in page.text
     assert "Riverside Motel" in page.text  # who it is, from the call it was approved with
     assert client.post("/approved", headers=as_claude, data={"remove": "0255500000"}).status_code == 403
     assert client.post("/approved", headers=as_claude, data={"add": "0255501111"}).status_code == 403
@@ -242,3 +245,28 @@ def test_deleting_an_ended_call(tmp_path):
     assert manager.get(call.id) is None
     assert client.get(f"/calls/{call.id}", headers=as_owner).status_code == 404
     loop.close()
+
+
+@pytest.mark.asyncio
+async def test_a_call_waiting_for_a_line_and_its_notes_survive_a_restart(tmp_path):
+    manager, _ = manager_for(tmp_path)
+    call = manager.start_call("0255500000", BRIEF, run_at=time.time() + 3600)
+    call.notes.append("Not connected: busy.")
+    call.error = "busy"
+    call.changed()
+    other = manager.start_call("0255500001", BRIEF, run_at=time.time() + 3600)
+    other.status = "queued"  # approved, its time has come, the line is taken
+    other.changed()
+    live = manager.start_call("0255500002", BRIEF, run_at=time.time() + 3600)
+    live.status = "connected"
+    live.changed()
+    manager.db.fail_unfinished_calls()
+    later, _ = manager_for(tmp_path)
+    assert later.db.get_call(live.id)["status"] == "failed"
+    assert later.db.get_call(other.id)["status"] == "scheduled"
+    assert later.resume_pending() == 2
+    resumed = later.calls[call.id]
+    resumed.changed()
+    assert later.db.get_call(call.id)["notes"] == ["Not connected: busy."] and resumed.error == "busy"
+    for c in later.calls.values():
+        await later.hang_up(c.id)
