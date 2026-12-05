@@ -1209,7 +1209,10 @@ async def main() -> None:
                          "mkdir -p data && sudo chown 10001 data")
     db = Database(cfg.data_dir)
     db.fail_unfinished_calls()
-    speech = Speech(cfg.stt, cfg.tts, cfg.stt_language, cfg.tts_voice, cfg.audio_rate, cfg.tts_pronounce)
+    # Our own number is said digit by digit, however the model writes it.
+    own = campaigns.OwnNumber(cfg.callback_number, cfg.dial_rules.country, cfg.dial_rules.local_area_code)
+    speech = Speech(cfg.stt, cfg.tts, cfg.stt_language, cfg.tts_voice, cfg.audio_rate, cfg.tts_pronounce,
+                    rewrite=own.read_out if own else None)
     dialog = Dialog(cfg.dialog_llm, cfg.owner_name, cfg.ollama_url, cfg.ollama_keep_alive, cfg.agent_name)
     inbound_dialog = dialog
     if cfg.inbound_dialog_llm and cfg.inbound_dialog_llm != cfg.dialog_llm:

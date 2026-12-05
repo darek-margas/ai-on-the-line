@@ -291,7 +291,7 @@ class CallManager:
             brief.may_share = brief.may_share + [item for item in belongs.may_share if item not in brief.may_share]
             if not self.hides_number(phone, hide_number):  # they can only ring back a number they can see
                 brief.context = campaigns.with_ring_back(brief.context, belongs, self.cfg.owner_name,
-                                                         zone or self.cfg.timezone, self.cfg.callback_number)
+                                                         zone or self.cfg.timezone, self.own_number.written())
         why = None if must_approve else approved_by or self.auto_approval(phone)
         call = CallState(id=str(uuid.uuid4()), phone=phone, brief=brief, owner=self.cfg.owner_name, db=self.db,
                          campaign=campaign, links=dict(links or {}))
@@ -321,6 +321,11 @@ class CallManager:
         task.add_done_callback(self._tasks.discard)
 
     # Campaigns (campaigns.py)
+
+    @property
+    def own_number(self) -> campaigns.OwnNumber:
+        rules = self.cfg.dial_rules
+        return campaigns.OwnNumber(self.cfg.callback_number, rules.country, rules.local_area_code)
 
     def callback_settings(self) -> campaigns.Settings:
         cfg = self.cfg
@@ -398,7 +403,7 @@ class CallManager:
         if not self.hides_number(call.phone, call.schedule.get("hide_number")):
             brief.context = campaigns.with_ring_back(brief.context, campaign, self.cfg.owner_name,
                                                      call.schedule.get("zone") or self.cfg.timezone,
-                                                     self.cfg.callback_number)
+                                                     self.own_number.written())
         call.campaign = campaign_id
         call.changed()
         return None

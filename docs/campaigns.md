@@ -108,10 +108,14 @@ One campaign can be open at a time. Two would put two purposes in front of every
 
 A person doing this research by phone says it all the time: "That's fine. Could you check with your fleet manager and call me back on this number when you know?" Outside a campaign the agent can't say it, because whoever answered the return call would know nothing about the first one.
 
-On a call placed for a campaign it can. The server adds an instruction to the call's context:
+On a call placed for a campaign it can. It is a fallback. The call is there to get the answers from the person on the line, and an agent that offers a ring-back early has found a polite way to stop asking. The first voicemail-only version of this said nothing about order, so the instruction now does.
 
-- offer it once, when the person can't answer now and has to check or ask someone, and not when everything has been answered;
-- say it is this same number, the one the call comes from, and give no other. With `CALLBACK_NUMBER` set the agent knows the digits, reads them out if asked, and puts them in a voicemail;
+The server adds it to the call's context:
+
+- the aim is the answers, on this call. Ask every question first and take what they can say now: a rough figure or a range is worth more than a promise to ring;
+- if they'd have to check, ask whether they can look it up while the agent waits, or whether the person who knows is there;
+- only for what is still open after that, offer it, once. Never as an opening, never to end a call sooner, and not when everything has been answered;
+- say it is this same number, the one the call comes from, and give no other. With `CALLBACK_NUMBER` set the agent knows the digits, reads them out if asked, and puts them in a voicemail. The number is spoken digit by digit: Piper reads "5550" as five thousand five hundred and fifty, and Whisper heard "02" back as "0 to";
 - say the owner's assistant will pick up, and that they only need to say which business they are from and that they are returning the call. The business name is what the match is made on when they ring from another phone;
 - say until when: the campaign's last day, as "Saturday 12 December". A campaign that closes before nine in the morning is announced as ending the day before;
 - a voicemail message ends with the same offer in one sentence.
@@ -120,7 +124,9 @@ A call with caller ID hidden doesn't get the instruction: nobody can ring back a
 
 The text is the server's, not the client's, so it reads the same on every call and the date is always the campaign's own.
 
-The agent can't find out its own number. What a callee's phone shows is decided by the phone provider, not by what the PBX sends, so neither `CALLER_ID` nor ARI is a reliable source. `CALLBACK_NUMBER` is where you write the number as people see it. Without it the agent says "this number" and relies on the callee's phone having shown it, and a voicemail carries no digits, which is weaker: the person listening later may not have the call log in front of them.
+The agent can't find out its own number. What a callee's phone shows is decided by the phone provider, not by what the PBX sends, so neither `CALLER_ID` nor ARI is a reliable source. `CALLBACK_NUMBER` is where you write the number as people see it, in any form: `02 5550 0199`, `+61 2 5550 0199` or `0255500199` are the same number. Without it the agent says "this number" and relies on the callee's phone having shown it, and a voicemail carries no digits, which is weaker: the person listening later may not have the call log in front of them.
+
+The agent tells callees the national form. Whatever form ends up in a sentence, national, international with or without the `+`, run together, in brackets, or without its area code when `DIAL_LOCAL_AREA_CODE` is set, it is recognised as that number and read out in the groups the country's numbering plan gives it: "zero two, five five five zero, zero one nine nine", or "plus six one, two, …" when it was written internationally. The grouping comes from the `phonenumbers` library and `DIAL_COUNTRY`, not from where you put the spaces. Other numbers in a sentence are left as they are.
 
 ### Writing the three public fields
 
@@ -155,7 +161,7 @@ A proposed return call appears like any other call waiting for approval, with th
 | `.env` | Default | Meaning |
 | --- | --- | --- |
 | `CALLBACKS` | `on` | `off`: campaigns still inform the screener, but nothing is matched and no return call is proposed |
-| `CALLBACK_NUMBER` | empty | Your number as a callee's phone shows it, e.g. `02 5550 0199`. Used when the agent offers a ring-back. Empty: it says "this number" |
+| `CALLBACK_NUMBER` | empty | Your number as a callee's phone shows it, national or international, e.g. `02 5550 0199`. Used when the agent offers a ring-back. Empty: it says "this number" |
 | `CAMPAIGN_MAX_DAYS` | `14` | Longest window `open_campaign` accepts |
 | `CALLBACK_THRESHOLD` | `0.72` | How alike a named organisation and a callee must be, 0 to 1 |
 | `CALLBACK_MARGIN` | `0.12` | How far the best match must lead the second |

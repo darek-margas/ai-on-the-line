@@ -25,6 +25,9 @@ from difflib import SequenceMatcher
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import phonenumbers
+from phonenumbers import PhoneNumberFormat
+
 from .dialing import DialRules, number_identity, number_is_type
 from .dialog import Brief, is_real_answer
 
@@ -306,13 +309,107 @@ OLD_VOICEMAIL_CLOSING = ('\n\nIf you leave a voicemail message, end it with: "Yo
 
 RING_BACK_MARK = "\n\nRinging back: "
 RING_BACK = RING_BACK_MARK + (
-    "if they can't answer now and have to check something or ask someone, offer once that they ring back on this "
-    "same number, the one this call comes from{number}, any time until {until}. Say that {owner}'s assistant will "
-    "pick up, and that they only need to say which business they are from and that they are returning this call. "
-    "Don't offer it when they have answered everything, and give no other number. If you leave a voicemail "
-    'message, end it with the same offer in one sentence: "You can ring this number back{number_said} until '
-    '{until} and I\'ll pick up."')
-NUMBER = " ({number}; say it only if they ask or are writing it down, slowly, in groups of digits)"
+    "a fallback, never the aim of this call. The aim is the answers, now, from the person on the line. Ask every "
+    "question first and take what they can tell you: a rough figure, a range or \"usually yes\" is worth more "
+    "than a promise to ring. If they say they'd have to check, first ask whether they can look it up while you "
+    "wait, or whether the person who knows is there. Only for what is still open after that, offer once that "
+    "they ring back on this same number, the one this call comes from{number}, any time until {until}. Say that "
+    "{owner}'s assistant will pick up, and that they only need to say which business they are from and that they "
+    "are returning this call. Never open with the offer, never use it to end a call sooner, and don't make it "
+    "when they have answered everything. Give no other number. If you leave a voicemail message, end it with the "
+    'same offer in one sentence: "You can ring this number back{number_said} until {until} and I\'ll pick up."')
+NUMBER = (" ({number}; say it only if they ask or are writing it down. However you write it, it is read out "
+          "digit by digit)")
+DIGIT_WORDS = dict(zip("0123456789+", "zero one two three four five six seven eight nine plus".split()))
+# Something in a sentence that could be a phone number: digits with the usual
+# spaces, brackets, dots and hyphens, perhaps a + in front.
+NUMBER_LIKE = re.compile(r"(?<![\w+])\+?\(?\d[\d ().\-]{4,}\d(?!\w)")
+
+
+def spoken_digits(grouped: str) -> str:
+    """"02 5550 0199" as the voice should say it: "zero two, five five five
+    zero, zero one nine nine". Piper reads a group of four digits as a
+    quantity ("nine thousand and forty-three"), which nobody can dial."""
+    groups = [" ".join(DIGIT_WORDS[ch] for ch in group if ch in DIGIT_WORDS) for group in (grouped or "").split()]
+    return ", ".join(g for g in groups if g)
+
+
+class OwnNumber:
+    """Our number as callees see it (CALLBACK_NUMBER), recognised in a sentence
+    however it is written and said digit by digit in the right groups.
+
+    People, and models, write one number three ways: national ("02 5550 0199",
+    "(02) 5550 0199", "0255500199"), international ("+61 2 5550 0199",
+    "+61255500199", "61 2 5550 0199") and bare, without its area code
+    ("5550 0199"). All are the same number. Where the digits are split is not
+    ours to guess: the numbering plan says, and the phonenumbers library knows
+    it per country. A number it can't place is kept in the groups it was
+    configured in and recognised only by its digits."""
+
+    def __init__(self, number: str, country: str = "AU", local_area_code: str = ""):
+        self.country = (country or "AU").upper()
+        self.area = re.sub(r"\D", "", local_area_code or "")
+        self.configured = " ".join((number or "").split())
+        self.parsed = self._parse(self.configured)
+        if self.parsed is not None:
+            national = phonenumbers.format_number(self.parsed, PhoneNumberFormat.NATIONAL)
+            self.national = " ".join(re.sub(r"[^\d ]", " ", national).split())
+            self.international = phonenumbers.format_number(self.parsed, PhoneNumberFormat.INTERNATIONAL)
+            self.international = " ".join(re.sub(r"[^\d+ ]", " ", self.international).split())
+        else:
+            self.national = self.international = " ".join(re.sub(r"[^\d+ ]", " ", self.configured).split())
+        self.digits = re.sub(r"\D", "", self.configured)
+
+    def __bool__(self) -> bool:
+        return bool(self.digits)
+
+    def _parse(self, text: str):
+        digits = re.sub(r"[^\d+]", "", text or "")
+        tries = [digits]
+        if not digits.startswith(("+", "0")):
+            tries.append("+" + digits)  # "61 2 5550 0199": international, the + left off
+            if self.area:
+                tries.append(self.area + digits)  # "5550 0199": no area code
+        for candidate in tries:
+            try:
+                parsed = phonenumbers.parse(candidate, self.country)
+            except phonenumbers.NumberParseException:
+                continue
+            if phonenumbers.is_valid_number(parsed):
+                return parsed
+        return None
+
+    def _is_ours(self, text: str) -> bool:
+        if self.parsed is None:
+            return re.sub(r"\D", "", text) == self.digits
+        other = self._parse(text)
+        return other is not None and (other.country_code, other.national_number) == (
+            self.parsed.country_code, self.parsed.national_number)
+
+    def written(self) -> str:
+        """For the brief: the national form, as someone in the same country dials it."""
+        return self.national
+
+    def spoken(self, international: bool = False) -> str:
+        return spoken_digits(self.international if international else self.national)
+
+    def read_out(self, text: str) -> str:
+        """The sentence with our number, wherever and however it is written,
+        replaced by its digits as words. Other numbers are left alone."""
+        if not self:
+            return text
+
+        def replace(match: re.Match) -> str:
+            found = match.group(0)
+            if not self._is_ours(found):
+                return found
+            digits = re.sub(r"\D", "", found)
+            abroad = found.lstrip("(").startswith("+") or (
+                self.parsed is not None and digits.startswith(str(self.parsed.country_code))
+                and not digits.startswith("0"))
+            return self.spoken(international=abroad)
+
+        return NUMBER_LIKE.sub(replace, text)
 
 
 def until_spoken(closes: float, zone: str) -> str:

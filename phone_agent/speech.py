@@ -37,7 +37,7 @@ def resample(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 
 class Speech:
     def __init__(self, stt: tuple[str, int], tts: tuple[str, int], language: str, voice: str, rate: int = 16000,
-                 pronounce: dict[str, str] | None = None):
+                 pronounce: dict[str, str] | None = None, rewrite=None):
         self.stt = stt
         self.tts = tts
         self.language = language
@@ -46,10 +46,15 @@ class Speech:
         # Spellings that make the voice say a word right, e.g. {"Siobhan": "Shivawn"}
         # (Piper reads unusual names letter by letter or wrongly).
         self.pronounce = pronounce or {}
+        # A function applied to every line before it is spoken, e.g. to read
+        # our own phone number out digit by digit (campaigns.OwnNumber).
+        self.rewrite = rewrite
         self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
         self._cache_bytes = 0
 
     def _spoken(self, text: str) -> str:
+        if self.rewrite is not None:
+            text = self.rewrite(text)
         for word, spoken in self.pronounce.items():
             text = re.sub(rf"\b{re.escape(word)}\b", spoken, text)
         return text

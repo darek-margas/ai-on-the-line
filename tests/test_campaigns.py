@@ -247,6 +247,11 @@ async def test_call_for_a_campaign_gets_its_share_list_and_the_voicemail_closing
     until = campaigns.until_spoken(campaign.closes, manager.cfg.timezone)
     assert f"any time until {until}" in call.brief.context and "this same number" in call.brief.context
     assert "Alex's assistant will pick up" in call.brief.context and "which business they are from" in call.brief.context
+    # It is the fallback: the questions come first, and the offer is only for what stays open.
+    offer = call.brief.context[call.brief.context.index("Ringing back: "):]
+    assert offer.startswith("Ringing back: a fallback, never the aim of this call.")
+    assert offer.index("Ask every question first") < offer.index("look it up while you wait") < offer.index("offer once")
+    assert "Only for what is still open after that" in offer and "Never open with the offer" in offer
     plain = manager.start_call(MOTEL, dataclasses.replace(brief, context="", may_share=[]))
     assert "Ringing back" not in plain.brief.context  # only calls of a campaign carry it
     assert manager.db.get_call(call.id)["campaign"] == campaign.id
@@ -304,10 +309,48 @@ async def test_ring_back_offer_names_our_number_only_when_the_server_knows_it(tm
     assert "comes from (02 5550 0999; say it only if they ask" in named
     assert '"You can ring this number back, 02 5550 0999, until' in named
 
-    told = manager_for(tmp_path / "told", callback_number="02 5550 0999")
+    told = manager_for(tmp_path / "told", callback_number="+61 2 5550 0999")  # international in the settings
     brief = Brief(goal="g", callee="Motel", opening_line="Hi, I'm Alex's assistant.", questions={"q": "q?"})
     call = told.start_call(MOTEL, brief, campaign=open_one(told).id)
     assert "02 5550 0999" in call.brief.context
+
+
+def test_our_number_is_spoken_digit_by_digit_however_it_is_written():
+    from phone_agent.speech import Speech
+
+    own = campaigns.OwnNumber(" +61 2  5550 0199 ", "AU", "02")  # configured in the international form
+    assert own.written() == "02 5550 0199"  # the brief gets the national one
+    national = "zero two, five five five zero, zero one nine nine"
+    international = "plus six one, two, five five five zero, zero one nine nine"
+    assert own.spoken() == national and own.spoken(international=True) == international
+
+    for written in ("02 5550 0199", "(02) 5550 0199", "0255500199", "02-5550-0199", "02 55 50 01 99"):
+        assert own.read_out(f"Ring me on {written}, any time.") == f"Ring me on {national}, any time.", written
+    for written in ("+61 2 5550 0199", "+61255500199", "61 2 5550 0199", "+61 (2) 5550 0199"):
+        assert own.read_out(f"It's {written}.") == f"It's {international}.", written
+    # Without its area code: the same number here, said in full so that anyone can dial it.
+    assert own.read_out("It's 5550 0199.") == f"It's {national}."
+
+    # Other numbers, prices and dates stay as written.
+    for other in ("Room 0199 is free on the 12th.", "It's 02 5550 0198.", "That's 1,250 dollars for 3 nights.",
+                  "Call 0491 570 156 instead.", "Between 15 and 31 January 2027."):
+        assert own.read_out(other) == other
+
+    # The same number set in the national form behaves the same.
+    assert campaigns.OwnNumber("02 5550 0199").read_out("+61 2 5550 0199") == international
+    # A mobile splits 4-3-3, a 1300 number 4-3-3: the plan decides, not us.
+    assert campaigns.OwnNumber("0491570156").written() == "0491 570 156"
+    assert campaigns.OwnNumber("1300 975 707").spoken() == "one three zero zero, nine seven five, seven zero seven"
+    # Another country's plan.
+    assert campaigns.OwnNumber("020 7946 0958", "GB").read_out("+442079460958").startswith("plus four four, two zero, ")
+
+    # Not a number the library can place: kept in the groups it was set in, matched by its digits.
+    odd = campaigns.OwnNumber("7001 22")
+    assert odd.written() == "7001 22" and odd.read_out("Dial 700122 now.") == "Dial seven zero zero one, two two now."
+    assert not campaigns.OwnNumber("") and campaigns.OwnNumber("").read_out("02 5550 0199") == "02 5550 0199"
+
+    speech = Speech(("stt", 1), ("tts", 1), "en", "voice", pronounce={"Alex": "Aleks"}, rewrite=own.read_out)
+    assert speech._spoken("Alex is on 0255500199.") == f"Aleks is on {national}."
 
 
 def test_last_day_for_ringing_back_as_it_is_said():
