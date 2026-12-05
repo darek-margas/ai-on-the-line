@@ -126,7 +126,7 @@ def call_sample(call: dict, owner: str, recordings_dir: str = "", levelled: str 
     for i, (who, text) in enumerate(call.get("transcript") or []):
         lines.append({
             "t": round(times[i], 1) if i < len(times) and times[i] is not None else None,
-            "who": "agent" if who == "agent" else ("caller" if inbound else "callee"),
+            "who": who if who in ("agent", "owner") else ("caller" if inbound else "callee"),
             "text": redact(text, names),
         })
     # A callee line is stamped when they started speaking, so it can come before

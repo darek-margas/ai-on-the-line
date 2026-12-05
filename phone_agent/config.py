@@ -92,6 +92,11 @@ class Config:
     owner_bio: str = ""
     # The agent's own name, given when someone asks for it. Empty: "I'm <owner>'s assistant".
     agent_name: str = "Jenny"
+    # Bringing the owner into a call (handover.py). handover_to: name -> the
+    # owner's own extension or number; a call may only name one of these.
+    agent_name_variants: tuple = ()  # how speech recognition spells the name
+    handover_to: dict = None
+    handover_answer_seconds: int = 30
     # Downloaded recordings: a spoken "Recorded with AI on the Line." at the end,
     # and the voice named in the credit line (empty if you use another voice).
     export_spoken_credit: bool = True
@@ -179,6 +184,9 @@ class Config:
             owner_pronouns=_env("OWNER_PRONOUNS", "they"),
             owner_bio=_env("OWNER_BIO", ""),
             agent_name=_env("AGENT_NAME", "Jenny").strip(),
+            agent_name_variants=tuple(v.strip() for v in _env("AGENT_NAME_VARIANTS", "").split(",") if v.strip()),
+            handover_to=_named(_env("HANDOVER_TO", "")),
+            handover_answer_seconds=int(_env("HANDOVER_ANSWER_SECONDS", "30")),
             export_spoken_credit=_env("EXPORT_SPOKEN_CREDIT", "true").lower() == "true",
             credit_voice=_env("CREDIT_VOICE", "Jenny (Dioco)"),
             screener_recording_notice=_env("SCREENER_RECORDING_NOTICE", "true").lower() == "true",
@@ -198,6 +206,16 @@ class Config:
             public_url=_env("PUBLIC_URL", f"http://localhost:{_env('HTTP_PORT', '8090')}").rstrip("/"),
             **_approval(),
         )
+
+
+def _named(value: str) -> dict:
+    """"desk=7001; mobile=0491 570 156" -> {"desk": "7001", "mobile": "0491 570 156"}."""
+    named = {}
+    for part in value.split(";"):
+        name, sep, number = part.partition("=")
+        if sep and name.strip() and number.strip():
+            named[name.strip().lower()] = number.strip()
+    return named
 
 
 def _keep_warm(value: str) -> int:

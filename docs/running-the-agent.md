@@ -123,6 +123,8 @@ The tools are `place_call`, `get_call`, `list_calls`, `cancel_call`, `hang_up`, 
 | `get_status` | Calling hours, approval mode, which numbers may be dialled, limits, what is waiting. Tests nothing |
 | `check_setup` | Tests Piper, Whisper, the PBX and the model |
 
+`place_call` also takes `transfer_to`, which lets the agent put the callee on hold and ring you when they ask for the account holder or won't talk to an AI. See [Bringing the owner into a call](handover.md).
+
 A call placed with retries stays one call with one ID. Each attempt that didn't connect is listed under `attempts` with the reason the PBX gave, and on the call's page. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service (hang-up causes 1, 22, 28), when the network refuses twice running with the same cause, or when the next try would fall outside `CALL_HOURS`. A phone that is switched off (cause 20) is tried again.
 
 Every result carries `approval`: `not_needed`, `needed`, `approved` or `rejected`.

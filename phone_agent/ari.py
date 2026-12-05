@@ -20,13 +20,13 @@ class Ari:
         self.http = httpx.AsyncClient(base_url=url, auth=(user, password), timeout=10)
 
     async def originate(self, endpoint: str, call_id: str, caller_id: str, audiosocket: str, timeout: int,
-                        channel_id: str | None = None) -> str:
+                        channel_id: str | None = None, context: str = "phone-agent") -> str:
         """Dial out; when answered, the channel runs [phone-agent] which connects AudioSocket.
         channel_id: the id the channel gets, chosen by us so a lost reply can't
         leave a call ringing that we have no name for."""
         params = {
             "endpoint": endpoint,
-            "context": "phone-agent",
+            "context": context,
             "extension": "s",
             "priority": 1,
             "timeout": timeout,

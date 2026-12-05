@@ -454,6 +454,16 @@ exten => s,1,NoOp(AI on the Line call ${AGENT_UUID})
  same => n,Dial(AudioSocket/${AGENT_SOCKET}/${AGENT_UUID}/c(slin16))
  same => n,Hangup()
 
+; [phone-agent-owner]: your own line when the agent brings you into a call
+; (HANDOVER_TO in its .env). It rings you over ARI; when you answer, your audio
+; goes to the agent on a connection of its own. The two lines are never bridged
+; here: the agent passes the audio across, so it knows which line a voice is on.
+[phone-agent-owner]
+exten => s,1,NoOp(AI on the Line: owner's line ${AGENT_UUID})
+ same => n,Set(CDR(userfield)=phone-agent-owner:${AGENT_UUID})
+ same => n,Dial(AudioSocket/${AGENT_SOCKET}/${AGENT_UUID}/c(slin16))
+ same => n,Hangup()
+
 ; [phone-agent-hidden]: calls the agent places with your caller ID withheld
 ; (DIAL_HIDE_NUMBER_ENDPOINT in its .env) start here instead of in the usual
 ; context. The caller ID is marked private, then the call is dialled as usual.

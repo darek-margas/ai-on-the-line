@@ -19,6 +19,7 @@ import numpy as np
 import soxr
 
 from . import audiosocket as ass
+from . import handover
 from . import dtmf
 from .dialog import Dialog, Turn, says_goodbye
 from .speech import Speech, SpeechTimeout
@@ -451,8 +452,24 @@ class CallSession:
         barge_in: bool,
         send_dtmf=None,
         max_hold_seconds: int = 1800,
+        bring_owner=None,
+        hang_up_leg=None,
+        agent_names: tuple[str, ...] = (),
     ):
         self.call = call
+        # Bringing the owner in (handover.py). bring_owner() rings them and
+        # returns their line, or None; without it the call is ours alone.
+        self.bring_owner = bring_owner
+        self.hang_up_leg = hang_up_leg
+        self.agent_names = agent_names
+        self.mode = "call"  # "hold": the callee waits while we talk to the owner; "conference": all three
+        self.owner_leg: handover.OwnerLeg | None = None
+        self.side: asyncio.Queue = asyncio.Queue()  # what either line says while not in "call" mode
+        self.owner_attempts = 0
+        self.handover_seconds = 0.0  # not counted against the call's time limit
+        self.handover_started = 0.0
+        self._hold_tone: list[bytes] = []
+        self._hold_tone_at = 0
         self.send_dtmf = send_dtmf  # real keypad events (AMI); in-band tones if None
         self.reader = reader
         self.writer = writer
@@ -981,6 +998,14 @@ class CallSession:
                 await self._press(turn.dtmf)
             if turn.say and not turn.spoken:
                 await self._say(turn.say)
+            if turn.bring_owner and self._can_bring_owner():
+                self.owner_attempts += 1
+                if not turn.say:
+                    await self._say(f"I'll bring {call.owner} in, one moment.")
+                pending_event = await handover.Handover(self).run()
+                if pending_event is None:
+                    return  # the call ended while the owner was being rung or was on it
+                continue
             if turn.end_call and inbound:
                 # We never hang up on a caller: Purgatory wastes their time, not ours.
                 # After our goodbye we just stay quiet until they hang up.
@@ -1133,9 +1158,11 @@ class CallSession:
         """One model turn, or TimeoutError if no words came within limit seconds.
         A reply that has started streaming gets STREAMING_TURN_SECONDS to finish."""
         call = self.call
+        # Only passed when it applies: a dialog that never brings anyone in needn't know the word.
+        more = {"bring_owner": True} if self._can_bring_owner() else {}
         task = asyncio.ensure_future(self.dialog.next_turn(
             call.brief, call.transcript, call.answers, event + self._call_length(), call.notes,
-            on_sentence=self._say_streamed,
+            on_sentence=self._say_streamed, **more,
         ))
         try:
             done, _ = await asyncio.wait({task}, timeout=limit)
@@ -1376,7 +1403,12 @@ class CallSession:
 
     def _hold_total(self) -> float:
         current = time.monotonic() - self._hold_started if self._on_hold_flag and self._hold_started else 0.0
-        return self._held_seconds + current
+        with_owner = time.monotonic() - self.handover_started if self.mode != "call" else 0.0
+        return self._held_seconds + current + self.handover_seconds + with_owner
+
+    def _can_bring_owner(self) -> bool:
+        return (self.bring_owner is not None and self.mode == "call"
+                and self.owner_attempts < handover.MAX_ATTEMPTS and self.call.brief.direction != "inbound")
 
     async def _say(self, text: str) -> None:
         """Start speaking as soon as the first sentence is rendered; the rest is
@@ -1461,7 +1493,10 @@ class CallSession:
                 kind, payload = await ass.read_message(self.reader)
                 if kind in ass.AUDIO_RATES:
                     self._audio_clock = time.monotonic()
-                    self._feed_vad(self._to_session_rate(kind, payload))
+                    pcm = self._to_session_rate(kind, payload)
+                    if self.mode == "conference" and self.owner_leg is not None:
+                        self.owner_leg.from_callee.push(pcm)  # the owner hears them
+                    self._feed_vad(pcm)
                 elif kind in (ass.KIND_HANGUP, ass.KIND_ERROR):
                     break
                 else:
@@ -1471,8 +1506,23 @@ class CallSession:
         finally:
             self.hung_up = True
             self.utterances.put_nowait(HANGUP)
+            self.side.put_nowait(("callee", handover.HANGUP, time.time()))
 
     def _feed_vad(self, pcm: bytes) -> None:
+        if self.mode != "call":
+            # On hold, or in the conference with the owner: what the callee says
+            # is written down by the handover and answers nothing. In the
+            # conference their speech stops ours, as the owner's does.
+            for event, utterance in self.segmenter.push(pcm):
+                if event == "start":
+                    self._speech_began = time.time() - self.segmenter.start_frames * ass.FRAME_MS / 1000
+                    if self.mode == "conference":
+                        self._frames.clear()
+                        if self.owner_leg is not None:
+                            self.owner_leg.stop_speaking()
+                else:
+                    self.side.put_nowait(("callee", utterance, self._speech_began))
+            return
         for event, utterance in self.segmenter.push(pcm):
             if event == "start":
                 # Remember what we were saying when it started, for the echo check.
@@ -1569,6 +1619,13 @@ class CallSession:
                     self.segmenter.start_frames = START_MS_IDLE // 20
                     self._drained.set()
                 frame = self.silence
+            if self.mode == "hold" and frame is self.silence:
+                if not self._hold_tone:
+                    self._hold_tone = handover.hold_tone(self.rate)
+                frame = self._hold_tone[self._hold_tone_at % len(self._hold_tone)]
+                self._hold_tone_at += 1
+            elif self.mode == "conference" and self.owner_leg is not None:
+                frame = handover.mix(frame, self.owner_leg.to_callee.pop())  # they hear the owner
             self.writer.write(ass.encode(self.out_kind, frame))
             await self.writer.drain()
             next_at += 0.02

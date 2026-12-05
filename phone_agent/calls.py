@@ -179,7 +179,7 @@ class CallState:
     def set_answers(self, answers: dict[str, str]) -> None:
         """Take the model's answers for this turn, noting for each one that is
         new or changed which line of the other side it had just heard."""
-        heard = next((n for n in range(len(self.transcript), 0, -1) if self.transcript[n - 1][0] != "agent"), None)
+        heard = next((n for n in range(len(self.transcript), 0, -1) if self.transcript[n - 1][0] == "callee"), None)
         for name, value in answers.items():
             if heard and self.answers.get(name) != value:
                 lines = self.sources.setdefault(name, [])
@@ -243,6 +243,7 @@ class CallManager:
         self.inbound_dialog = inbound_dialog or dialog  # INBOUND_DIALOG_LLM, if set
         self.ari = ari
         self.ami = Ami(cfg.ami_url, cfg.ami_user, cfg.ami_password) if cfg.ami_url else None
+        self.owner_lines: dict[str, asyncio.Future] = {}  # the owner being rung for a call: leg id -> their line
         self.events: AriEvents | None = None  # the PBX's event stream, when the server has started one
         self.calls: dict[str, CallState] = {}
         self._slots = asyncio.Semaphore(cfg.max_concurrent_calls)
@@ -270,6 +271,10 @@ class CallManager:
         hide_number: withhold our caller ID or show it; None: by the number's type.
         retries: dial again this many times, retry_minutes apart, if it doesn't connect."""
         normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
+        if brief.transfer_to and self.handover_number(brief) is None:
+            raise ValueError(f"transfer_to {brief.transfer_to!r} isn't one of this server's HANDOVER_TO names"
+                             + (f" ({', '.join(sorted(self.cfg.handover_to))})" if self.cfg.handover_to else
+                                ": none are set, so no call can bring the owner in"))
         if hide_number and not self.can_hide_number:
             raise ValueError("can't hide the number: this server has no DIAL_HIDE_NUMBER_ENDPOINT or "
                              "DIAL_HIDE_NUMBER_PREFIX set")
@@ -752,6 +757,40 @@ class CallManager:
                     return call.connected.is_set()
         return False
 
+    def handover_number(self, brief: Brief) -> str | None:
+        """The owner's number this call may ring, from HANDOVER_TO. None: it may not."""
+        if not brief.transfer_to or brief.direction == "inbound":
+            return None
+        return (self.cfg.handover_to or {}).get(brief.transfer_to.strip().lower())
+
+    async def ring_owner(self, call: CallState):
+        """Ring the owner on a second line for this call. Their line as
+        (reader, writer, channel id) once they answer, or None. The number
+        comes from the server's settings, never from the call."""
+        number = self.handover_number(call.brief)
+        if number is None:
+            return None
+        leg_id, channel_id = str(uuid.uuid4()), str(uuid.uuid4())
+        answered = self.owner_lines[leg_id] = asyncio.get_running_loop().create_future()
+        seconds = self.cfg.handover_answer_seconds
+        try:
+            await self.ari.originate(
+                self.cfg.dial_endpoint.format(number=dial_string(number, self.cfg.dial_rules)), leg_id,
+                self.cfg.caller_id, self.cfg.audiosocket_advertise, seconds, channel_id=channel_id,
+                context="phone-agent-owner")
+            reader, writer = await asyncio.wait_for(answered, seconds + 5)
+            return reader, writer, channel_id
+        except Exception as exc:
+            log.info("call %s: the owner's line didn't come up: %s", call.id,
+                     "no answer" if isinstance(exc, TimeoutError) else repr(exc))
+            try:
+                await self.ari.hangup(channel_id)
+            except Exception:
+                pass
+            return None
+        finally:
+            self.owner_lines.pop(leg_id, None)
+
     async def handle_audiosocket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             call_id = await asyncio.wait_for(ass.read_call_uuid(reader), AUDIOSOCKET_HELLO_SECONDS)
@@ -762,6 +801,10 @@ class CallManager:
         except (ValueError, asyncio.IncompleteReadError) as exc:
             log.warning("bad AudioSocket connection: %s", exc)
             writer.close()
+            return
+        waiting = self.owner_lines.pop(call_id, None)
+        if waiting is not None and not waiting.done():
+            waiting.set_result((reader, writer))  # the owner answered: the call's handover takes the line
             return
         call = self.calls.get(call_id)
         if (call is None or call.connected.is_set() or call.status not in CONNECTABLE_STATUSES
@@ -798,6 +841,9 @@ class CallManager:
             max_hold_seconds=max(self.cfg.max_hold_seconds, call.schedule.get("max_seconds") or 0),
             barge_in=self.cfg.barge_in,
             send_dtmf=send_dtmf,
+            bring_owner=(lambda: self.ring_owner(call)) if self.handover_number(call.brief) else None,
+            hang_up_leg=self.ari.hangup if self.ari else None,
+            agent_names=tuple(n for n in (self.cfg.agent_name, *self.cfg.agent_name_variants) if n) or ("assistant",),
         )
         try:
             call.changed()

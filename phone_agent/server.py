@@ -134,7 +134,9 @@ def summarize(call: dict, base_url: str) -> dict:
         "approval": schedule.get("approval") or "not_needed",
         "answers": call["answers"] or {},
         "notes": call["notes"] or [],
-        "transcript": [f"{'Agent' if who == 'agent' else 'Callee'}: {text}" for who, text in call["transcript"] or []],
+        # "Owner" lines were heard on the owner's own line after they were brought into the call.
+        "transcript": [f"{ {'agent': 'Agent', 'owner': 'Owner'}.get(who, 'Callee')}: {text}"
+                       for who, text in call["transcript"] or []],
         "duration_seconds": duration,
         "error": call["error"],
         "page": f"{base_url}/calls/{call['id']}",
@@ -173,6 +175,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         hide_number: bool | None = None,
         retry_times: int = 0,
         retry_interval_minutes: int = 30,
+        transfer_to: str | None = None,
     ) -> dict:
         """Start a phone call. Returns a call_id immediately; poll get_call for the result.
 
@@ -196,12 +199,13 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             hide_number: Withhold the owner's caller ID on this call (true) or show it (false). Default: hidden for the number types in the server's DIAL_HIDE_NUMBER_FOR (call-centre numbers such as Australian 13/1300), shown otherwise. A callee can't ring back a hidden number, so leave it shown for small businesses. The owner sees it on the approval page.
             retry_times: Dial again up to this many times (max 5) if the call doesn't connect: busy, no answer, switched off, a passing network fault. It stays one call with one call_id; get_call shows each attempt. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service, when the network refuses twice the same way, or when the next try would fall outside calling hours.
             retry_interval_minutes: Minutes between attempts, 5 to 1440.
+            transfer_to: Let the agent bring the owner into the call: one of the names get_status lists under handover_targets (e.g. "desk", "mobile"). When the callee asks for the owner or account holder, or won't talk to an AI, the agent puts them on hold, rings the owner there, says privately who is waiting and why, and the owner joins, tells it to carry on, or gives it something to say. Use it for agencies and call centres that may insist on the account holder, and only when the owner can pick up while the call runs. Put in context what the owner would need to be told. Leave it out otherwise.
         """
         return start_call(
             phone, callee, goal, opening_line, {q.name: q.description for q in questions},
             may_share, must_not, context, callee_timezone, ignore_calling_hours, run_at,
             max_minutes=max_minutes, recording_notice=recording_notice, hide_number=hide_number,
-            retries=retry_times, retry_minutes=retry_interval_minutes,
+            retries=retry_times, retry_minutes=retry_interval_minutes, transfer_to=transfer_to,
         )
 
     def start_call(
@@ -222,6 +226,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         hide_number: bool | None = None,
         retries: int = 0,
         retry_minutes: int = 30,
+        transfer_to: str | None = None,
     ) -> dict:
         """Shared by the MCP tool and the test-call form."""
         if not questions:
@@ -260,6 +265,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             must_not=DEFAULT_MUST_NOT + (must_not or []),
             context=context,
             recording_notice=cfg.recording_notice if recording_notice is None else recording_notice,
+            transfer_to=(transfer_to or "").strip().lower(),
         )
         if leaks := held_back_leaks(brief):
             return {
@@ -365,6 +371,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             "max_call_minutes_default": round(cfg.max_call_seconds / 60),
             "max_call_minutes_limit": MAX_CALL_MINUTES,
             "max_retries": MAX_RETRIES,
+            # Names only: where the owner can be rung is the server's business.
+            "handover_targets": sorted(cfg.handover_to or {}),
             "recordings": bool(cfg.recordings_dir),
             "pbx_events": ("connected" if manager.events.connected else "not connected: a call that doesn't "
                            "connect is reported without the network's reason") if manager.events else "off",
@@ -519,7 +527,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         notes = "".join(f"<li>{esc(n)}</li>" for n in call["notes"] or [])
         other = "Caller" if inbound else "Callee"
         lines = "".join(
-            f"<div class='line {who}'><span class='who'>{'Agent' if who == 'agent' else other}</span>{esc(text)}</div>"
+            f"<div class='line {esc(who)}'><span class='who'>"
+            f"{'Agent' if who == 'agent' else esc(cfg.owner_name) if who == 'owner' else other}</span>{esc(text)}</div>"
             for who, text in call["transcript"] or []
         )
         cid = call["id"]
@@ -571,6 +580,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 + (f"<p>Time limit: {round(limit / 60)} minutes.</p>" if limit else "")
                 + ("<p>Says the call is recorded if their announcement says so.</p>"
                    if brief.get("recording_notice") else "")
+                + (f"<p>May put them on hold and ring you on <b>{esc(brief['transfer_to'])}</b> to bring you in.</p>"
+                   if brief.get("transfer_to") else "")
             )
             if call["status"] == "scheduled":
                 approval = f"<div class='approve'><h2>Scheduled</h2>{details}</div>"
@@ -789,7 +800,7 @@ def delete_form(cid: str) -> str:
         "'Delete this call? Its transcript, answers and notes are removed for good. "
         "The PBX keeps its own recording.')\"><button class='secondary'>Delete call</button></form>"
     )
-GOOD = {"completed"}
+GOOD = {"completed", "handed_over"}
 BAD = {"failed", "technical_failure"}
 
 
@@ -902,6 +913,7 @@ button.secondary {{ background: transparent; color: var(--bad); border: 1px soli
 .transcript {{ display: flex; flex-direction: column; gap: 6px; }}
 .line {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; max-width: 85%; }}
 .line.agent {{ background: var(--agent); align-self: flex-end; }}
+.line.owner {{ border-color: var(--good); align-self: center; }}
 .line .who {{ display: block; font-size: 12px; font-weight: 600; color: var(--muted); }}
 .error {{ color: var(--bad); font-weight: 600; }}
 label {{ display: block; margin: 12px 0; font-weight: 600; }}

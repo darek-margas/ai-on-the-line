@@ -73,7 +73,7 @@ def body_for(row: dict, page: str, zone: str, recording_note: str) -> str:
     other = "Caller" if (row.get("brief") or {}).get("direction") == "inbound" else "Callee"
     lines.append("Transcript")
     for who, text in row.get("transcript") or []:
-        lines.append(f"  {'Agent' if who == 'agent' else other}: {text}")
+        lines.append(f"  {'Agent' if who == 'agent' else 'Owner' if who == 'owner' else other}: {text}")
     if row.get("error"):
         lines += ["", f"Error: {row['error']}"]
     lines += ["", recording_note]
