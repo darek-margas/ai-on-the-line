@@ -14,12 +14,12 @@ from zoneinfo import ZoneInfo
 from . import audiosocket as ass
 from .ami import Ami
 from . import campaigns
-from .ari import Ari, AriEvents, Dialled
+from .ari import Ari, AriEvents, Dialled, forwarded_text
 from .campaigns import Campaign
 from .config import Config
 from .db import Database
 from .dialog import Brief, Dialog
-from .dialing import dial_string, hides_number, is_extension, normalize_number, number_identity
+from .dialing import dial_digits, dial_string, hides_number, is_extension, normalize_number, number_identity
 from .inbound import PROFILES
 from .level import level_recording
 from .notify import email_call, wants_email
@@ -90,6 +90,8 @@ def how_it_ended(seconds: float, ring_timeout: int, dialled: Dialled | None = No
     return (f"Not connected: the call was ended from their side after {round(seconds)} seconds, before the "
             f"{ring_timeout} seconds of ringing we allow. Busy, switched off, rejected by the network, or "
             "their network stopped the ringing early.")
+
+
 PENDING_STATUSES = {"awaiting_approval", "scheduled"}  # not dialling yet, hold no slot
 # Hang-up causes that end the retries: trying again reaches the same thing.
 NO_SUCH_NUMBER = {1, 22, 28}  # unallocated, changed, not valid
@@ -862,6 +864,7 @@ class CallManager:
             return
         call.status = "dialing"
         call.schedule["dialled"] = time.time()  # a callback can only belong to a call that went out
+        call.schedule.pop("forwarded", None)  # an earlier attempt's
         # Our id for the channel, chosen before the request: if the reply is lost,
         # the PBX may be dialling anyway, and this is what hangs it up.
         call.channel_id = str(uuid.uuid4())
@@ -898,8 +901,10 @@ class CallManager:
             if self.events:
                 self.events.done(call.channel_id)
         if answered:
+            await self._note_forwarding(call, dialled)
             await call.conversation_over.wait()
         else:
+            await self._note_forwarding(call, dialled, up=False)
             # The owner hanging up while it rings also makes the channel vanish.
             call.status = "cancelled" if call.cancel_requested else "not_answered"
             call.set_outcome("not_answered")
@@ -909,6 +914,37 @@ class CallManager:
                 log.info("call %s: %s", call.id, note)
                 call.notes.append(note)
             await self.ari.hangup(call.channel_id)
+
+    async def _note_forwarding(self, call: CallState, dialled: Dialled | None, up: bool = True) -> None:
+        """Record whether the call was forwarded on its way, and what is known
+        of where. Two sources: forwards the PBX followed itself (in its events,
+        counted and with their targets), and, while the call is up, what the
+        far network signalled on the trunk leg. A network that forwards without
+        saying so leaves nothing, so "hops" is a minimum. Never in the way of
+        the call: it runs beside the conversation and gives up after 5 seconds."""
+        if dialled is None:
+            return
+        try:
+            found: dict[str, Any] = {}
+            if dialled.forwards:
+                found["pbx"] = list(dialled.forwards)
+            if up:
+                network = await asyncio.wait_for(self.ari.redirected(dialled.channels[:0:-1]), 5) or {}
+                answered_as = network.pop("answered_as", "")
+                # Only when it isn't the number we dialled, whatever its prefix.
+                if answered_as and dial_digits(answered_as)[-8:] != dial_digits(call.phone)[-8:]:
+                    found["answered_as"] = answered_as
+                if network:
+                    found["network"] = network
+            if not found:
+                return
+            # A forward the PBX followed also sets the count on the new leg.
+            found["hops"] = max(len(found.get("pbx", [])), found.get("network", {}).get("count", 0))
+            call.schedule["forwarded"] = found
+            call.changed()
+            log.info("call %s: %s", call.id, forwarded_text(found))
+        except Exception as exc:
+            log.info("call %s: couldn't read whether it was forwarded: %r", call.id, exc)
 
     def _email(self, call: CallState) -> None:
         """After a call that connected, in the background: level its recording,

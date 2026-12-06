@@ -602,3 +602,20 @@ async def test_withheld_callers_share_one_limit(tmp_path):
     first = manager.handle_callback(incoming(manager, campaign, phone="anonymous", organisation="Bidgee Caravan Park"))
     second = manager.handle_callback(incoming(manager, campaign, phone="", organisation="Sandy Point Caravan Park"))
     assert first["return_call"] and second["return_call"] is None and "that caller" in second["why"]
+
+
+def test_a_callback_from_the_number_a_call_was_forwarded_to_is_matched(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    motel, centre = placed(manager, campaign)
+    assert match(manager, campaign, MOBILE, "") is None
+    # The motel's line was forwarded to the owner's mobile, and the network said so.
+    motel["schedule"] = {"forwarded": {"hops": 1, "network": {"count": 1, "to": "+61" + campaigns.dial_digits(MOBILE)[1:]}}}
+    manager.db.save_call(motel)
+    found = match(manager, campaign, MOBILE, "")
+    assert found.call["id"] == motel["id"] and found.how == "forwarded"
+    # The number dialled still comes first.
+    centre["schedule"] = {"forwarded": {"answered_as": MOTEL}}
+    manager.db.save_call(centre)
+    assert match(manager, campaign, MOTEL, "").how == "number"
+    assert campaigns.forwarded_numbers({"schedule": {"forwarded": {"pbx": ["7998"], "answered_as": "x"}}}) == ["7998", "x"]

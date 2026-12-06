@@ -7,12 +7,30 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import secrets
 
 import httpx
 import websockets
 
 log = logging.getLogger(__name__)
+
+
+def forwarded_text(found: dict) -> str:
+    """One sentence for the call's page from what _note_forwarding recorded."""
+    hops, pbx, network = found.get("hops") or 0, found.get("pbx") or [], found.get("network") or {}
+    parts = []
+    if hops:
+        parts.append(f"Forwarded at least {'once' if hops == 1 else f'{hops} times'}.")
+    if pbx:
+        parts.append(f"The PBX was sent on to {', then '.join(pbx)}.")
+    if network.get("count"):
+        detail = "".join(f" {word} {network[key]}" for key, word in (("from", "from"), ("to", "to")) if network.get(key))
+        reason = f" ({network['reason']})" if network.get("reason") else ""
+        parts.append(f"Their network reported a forward{detail}{reason}.")
+    if found.get("answered_as"):
+        parts.append(f"The line that answered gave its number as {found['answered_as']}.")
+    return " ".join(parts)
 
 
 class Ari:
@@ -55,6 +73,40 @@ class Ari:
         response.raise_for_status()
         return response.json()["name"]
 
+    async def variable(self, channel_id: str, name: str) -> str:
+        """A channel variable or dialplan function such as REDIRECTING(count).
+        Empty when the channel is gone or the PBX can't read it."""
+        response = await self.http.get(f"/channels/{channel_id}/variable", params={"variable": name})
+        if response.status_code != 200:
+            return ""
+        return str(response.json().get("value") or "")
+
+    async def redirected(self, channel_ids: list[str]) -> dict | None:
+        """What the far side's signalling said about forwarding, read from the
+        legs of a call that is up (outermost first).
+
+        A "181 Call Is Being Forwarded" or a followed 302 leaves a count on
+        the leg: with PJSIP it is 1 however many times the call moved on, so
+        it says "forwarded", not how far. "to" is there when the carrier named
+        the target (a Diversion or History-Info header). "answered_as" is the
+        number the leg says it is connected to, which a carrier may set to
+        whoever picked up; the caller compares it with the number dialled."""
+        clean = lambda value: re.sub(r"[^0-9A-Za-z+_]", "", value)[:32]  # it comes from their network
+        found: dict = {}
+        for channel_id in channel_ids:
+            count = await self.variable(channel_id, "REDIRECTING(count)")
+            if "count" not in found and count.isdigit() and int(count) > 0:
+                found["count"] = int(count)
+                for key, name in (("from", "from-num"), ("to", "to-num"), ("reason", "reason")):
+                    value = clean(await self.variable(channel_id, f"REDIRECTING({name})"))
+                    if value and value != "unknown":
+                        found[key] = value
+            if "answered_as" not in found and not channel_id.endswith(";2"):
+                number = clean(await self.variable(channel_id, "CONNECTEDLINE(num)"))
+                if number:
+                    found["answered_as"] = number
+        return found or None
+
     async def hangup(self, channel_id: str) -> None:
         response = await self.http.delete(f"/channels/{channel_id}")
         if response.status_code not in (204, 404):
@@ -82,6 +134,20 @@ class Dialled:
         self.rang = False
         self.early_audio = False
         self.seen = False  # any event at all: the stream was up for this call
+        self.forwards: list[str] = []  # where the PBX was told to send the call instead, in order
+        # The far halves of Local channels the PBX made for this call. Only the
+        # one we originate is named "<id>;2"; these are known by name.
+        self._names: set[str] = set()
+
+    def _adopt(self, channel: dict) -> None:
+        channel_id, name = channel.get("id"), str(channel.get("name") or "")
+        if channel_id and channel_id not in self.channels:
+            self.channels.append(channel_id)
+        if name.startswith("Local/") and name.endswith(";1"):
+            self._names.add(name[:-1] + "2")
+
+    def _ours(self, channel: dict) -> bool:
+        return channel.get("id") in self.channels or (channel.get("name") or "") in self._names
 
     def feed(self, event: dict) -> None:
         kind = event.get("type")
@@ -90,11 +156,21 @@ class Dialled:
             peer_id = peer.get("id")
             if not peer_id or str(peer.get("name", "")).startswith("AudioSocket/"):
                 return  # the answered call being connected to us
+            caller = event.get("caller") or {}
             if peer_id not in self.channels:
-                if (event.get("caller") or {}).get("id") not in self.channels:
+                if not self._ours(caller):
                     return
-                self.channels.append(peer_id)  # a leg the PBX dialled for this call
+                self._adopt(caller)  # before its peer: the outermost leg stays last
+                self._adopt(peer)  # a leg the PBX dialled for this call
             self.seen = True
+            if event.get("forward"):
+                # The leg answered "try this number instead" (a 302, or a phone's
+                # own forward) and the PBX is following it. The event's CANCEL is
+                # the old leg being dropped, not how the call ended.
+                target = re.sub(r"[^0-9A-Za-z+*#]", "", str(event["forward"]).split("@")[0])[:32]
+                self.forwards.append(target or "?")
+                self._adopt(event.get("forwarded") or {})
+                return
             status = event.get("dialstatus") or ""
             if status == "RINGING":
                 self.rang = True
@@ -104,8 +180,9 @@ class Dialled:
                 self.statuses[peer_id] = status
             return
         channel = event.get("channel") or {}
-        if channel.get("id") not in self.channels:
+        if not self._ours(channel):
             return
+        self._adopt(channel)
         self.seen = True
         if kind == "ChannelStateChange" and channel.get("state") == "Ringing":
             self.rang = True

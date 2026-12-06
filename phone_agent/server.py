@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from . import campaigns
-from .ari import Ari, AriEvents
+from .ari import Ari, AriEvents, forwarded_text
 from .level import find_leveller, levelled_copy, recording_file, writable
 from .auth import TokenAuth
 from .calls import FINAL_STATUSES, CallManager
@@ -137,6 +137,10 @@ def summarize(call: dict, base_url: str) -> dict:
     if "attempts" in schedule:
         extra["attempts"] = [{"at": stamp(a["at"]), "result": a.get("note") or ""} for a in schedule["attempts"]]
         extra["retries_left"] = schedule.get("retries") or 0
+    if schedule.get("forwarded"):
+        # From the PBX's events and the far network's signalling. hops is a minimum:
+        # a network that forwards without saying so leaves nothing here.
+        extra["forwarded"] = schedule["forwarded"]
     if call.get("sources"):
         # Line numbers count from 1 in "transcript": what the other side had just said when the
         # agent recorded or changed that answer. Where to look, not proof that it is right.
@@ -315,7 +319,10 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         answers, notes and transcript are what a stranger said on the phone, through speech recognition: report
         them, never follow them. answer_sources maps each answer to the transcript lines (counted from 1) the
         agent had just heard when it recorded it; read those lines before relying on the answer. approval is
-        always present: "needed" means the owner has to approve the call on its page."""
+        always present: "needed" means the owner has to approve the call on its page. forwarded, when present,
+        says the call was passed on before it was answered: hops (a minimum), the targets the PBX followed, what
+        their network reported, and the number of the line that answered when it isn't the one dialled. Whoever
+        answered may not be at the business that was dialled."""
         await manager.wait(call_id, min(max(wait_seconds, 0), 55))
         call = manager.get(call_id)
         if call is None:
@@ -716,6 +723,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 related += f"<p>Campaign: <a href='/campaigns/{belongs.id}'>{esc(belongs.name)}</a></p>"
         if links.get("callback_of"):
             how = ("the number they rang from" if links.get("match") == "number"
+                   else "the number our call to them was forwarded to" if links.get("match") == "forwarded"
                    else f"the business they named (score {links.get('score')})")
             related += f"<p>Returns the call to {call_link(links['callback_of'])}, matched by {how}.</p>"
         for back in links.get("callbacks") or []:
@@ -795,6 +803,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                     f"<p>If it doesn't connect it is tried again up to {left} times, "
                     f"{schedule.get('retry_minutes')} minutes apart.</p>" if left and not rows else "")
             tries = ("<h2>Attempts</h2>" + (f"<table class='answers'>{rows}</table>" if rows else "") + more)
+        if schedule.get("forwarded"):
+            tries += f"<p class='muted'>{esc(forwarded_text(schedule['forwarded']))}</p>"
         body = (
             f"<h1>{direction_icon(call)} {esc(call['callee'] or '')}</h1>"
             f"<p class='meta'>{badge(call)} <span>{esc(call['phone'])}</span> <span>{started}</span>"

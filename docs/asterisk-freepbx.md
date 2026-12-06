@@ -67,6 +67,8 @@ You should get JSON with the Asterisk version.
 
 The agent also keeps a websocket open to `/ari/events` on the same port, with the same user. That is where it learns why a call didn't connect: busy, not in service, refused by the network. It asks for the events of every channel on the PBX, because its calls go through the dialplan, and uses only those of the call it is dialling. If the websocket can't connect, calls work as before and the note on a failed call is based on timing alone; the log says `PBX event stream down`.
 
+The same events show a call being forwarded. When a leg answers "try this number instead" (a SIP 302, or a desk phone's own forward) and the PBX follows it, the `Dial` event carries the target, so those are counted and listed. A forward inside the carrier's network is different: at best the carrier sends `181 Call Is Being Forwarded`, and Asterisk keeps only a flag on the trunk channel, set to 1 however far the call travelled. The agent reads that flag over ARI once the call is answered, with the forwarding number, the target (present only when the carrier sent a Diversion or History-Info header) and the connected-line number if it differs from the one dialled. All of it is on the call's page, in the emailed report and under `forwarded` in `get_call`. In a campaign, someone who rings back from a number the call was forwarded to is matched to that call; the return call still goes to the number dialled first. `hops` there is a minimum. Most mobile networks forward to voicemail without signalling anything, and then nothing is recorded.
+
 In `.env`:
 
 ```

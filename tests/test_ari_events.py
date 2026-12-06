@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import time
 
 import websockets
 
@@ -146,3 +147,95 @@ async def test_the_stream_feeds_watched_calls_and_reconnects():
         assert seen_headers[0][1].startswith("Basic ") and "subscribeAll=true" in seen_headers[0][0]
         events.done(ID)
         assert not events._watched
+
+
+def test_a_forward_the_pbx_follows_is_counted_and_its_legs_are_followed():
+    """A desk phone answers 302: the PBX drops that leg and dials the target
+    through a new Local channel, whose far half dials the trunk."""
+    phone = ch("1796377999.301", "PJSIP/7990-00000042")
+    onward = ch("1796377999.302", "Local/0255500123@from-internal-0000002d;1")
+    onward_far = ch("1796377999.303", "Local/0255500123@from-internal-0000002d;2")
+    trunk = ch("1796377999.304", "PJSIP/trunk-00000043")
+    dialled = fed([
+        {"type": "Dial", "caller": OTHER, "peer": phone, "dialstatus": ""},
+        {"type": "Dial", "caller": OTHER, "peer": phone, "forwarded": onward, "dialstatus": "CANCEL",
+         "forward": "0255500123@from-internal"},
+        {"type": "Dial", "caller": OTHER, "peer": onward, "dialstatus": ""},
+        {"type": "Dial", "caller": onward_far, "peer": trunk, "dialstatus": ""},
+        {"type": "Dial", "caller": onward_far, "peer": trunk, "dialstatus": "BUSY"},
+        {"type": "ChannelDestroyed", "channel": trunk, "cause": 17, "cause_txt": "User busy"},
+    ])
+    assert dialled.forwards == ["0255500123"]
+    assert dialled.status == "BUSY" and dialled.cause == (17, "User busy")  # not the dropped leg's CANCEL
+    assert dialled.channels[-1] == trunk["id"] and onward_far["id"] in dialled.channels
+    assert fed(NO_SUCH_EXTENSION).forwards == []
+
+
+class Legs:
+    """ARI's channel variables for the legs of a call that is up."""
+
+    def __init__(self, values):
+        self.values = values
+        from phone_agent.ari import Ari
+        self.redirected = lambda ids: Ari.redirected(self, ids)
+
+    async def variable(self, channel_id, name):
+        return self.values.get((channel_id, name), "")
+
+
+async def forwarding(tmp_path, dialled, values, phone="0255500000", up=True):
+    from tests.test_approval import BRIEF, manager_for
+
+    manager, _ = manager_for(tmp_path)
+    manager.ari = Legs(values)
+    call = manager.start_call(phone, BRIEF, run_at=time.time() + 3600)
+    await manager._note_forwarding(call, dialled, up=up)
+    found = call.schedule.get("forwarded")
+    await manager.hang_up(call.id)
+    return found
+
+
+async def test_what_the_network_said_is_read_from_the_trunk_leg(tmp_path):
+    from phone_agent.ari import forwarded_text
+
+    dialled = fed([{"type": "Dial", "caller": OTHER, "peer": TRUNK, "dialstatus": "ANSWER"}])
+    t = TRUNK["id"]
+    found = await forwarding(tmp_path, dialled, {
+        (t, "REDIRECTING(count)"): "1", (t, "REDIRECTING(from-num)"): "0255500000",
+        (t, "REDIRECTING(to-num)"): "0491 570 156\n", (t, "REDIRECTING(reason)"): "cfnr",
+        (t, "CONNECTEDLINE(num)"): "+61491570156"})
+    assert found == {"hops": 1, "answered_as": "+61491570156",
+                     "network": {"count": 1, "from": "0255500000", "to": "0491570156", "reason": "cfnr"}}
+    text = forwarded_text(found)
+    assert text.startswith("Forwarded at least once.") and "from 0255500000 to 0491570156 (cfnr)" in text
+    assert "gave its number as +61491570156" in text
+
+
+async def test_nothing_is_recorded_for_a_call_that_went_straight_through(tmp_path):
+    dialled = fed([{"type": "Dial", "caller": OTHER, "peer": TRUNK, "dialstatus": "ANSWER"}])
+    t = TRUNK["id"]
+    # The connected line is the number we dialled, in the carrier's format.
+    assert await forwarding(tmp_path, dialled, {(t, "REDIRECTING(count)"): "0",
+                                                (t, "CONNECTEDLINE(num)"): "+61255500000"}) is None
+    assert await forwarding(tmp_path, None, {}) is None
+
+    class Down:
+        async def redirected(self, ids):
+            raise ConnectionError("PBX gone")
+
+    from tests.test_approval import BRIEF, manager_for
+    manager, _ = manager_for(tmp_path)
+    manager.ari = Down()
+    call = manager.start_call("0255500001", BRIEF, run_at=time.time() + 3600)
+    await manager._note_forwarding(call, dialled)  # never raises into the call
+    assert "forwarded" not in call.schedule
+    await manager.hang_up(call.id)
+
+
+async def test_pbx_forwards_are_kept_for_a_call_that_never_connected(tmp_path):
+    dialled = fed([{"type": "Dial", "caller": OTHER, "peer": TRUNK, "forward": "7998", "dialstatus": "CANCEL",
+                    "forwarded": ch("9.1", "Local/7998@from-internal-0000002e;1")},
+                   {"type": "Dial", "caller": OTHER, "peer": TRUNK, "forward": "Local/7990@from-internal",
+                    "dialstatus": "CANCEL"}])
+    found = await forwarding(tmp_path, dialled, {}, up=False)
+    assert found == {"pbx": ["7998", "Local7990"], "hops": 2}

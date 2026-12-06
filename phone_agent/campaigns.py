@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 import phonenumbers
 from phonenumbers import PhoneNumberFormat
 
-from .dialing import DialRules, number_identity, number_is_type
+from .dialing import DialRules, dial_digits, number_identity, number_is_type  # noqa: F401 (dial_digits: tests)
 from .dialog import Brief, is_real_answer
 
 # Organisations that don't return calls and rarely ring at all. A caller who
@@ -147,7 +147,7 @@ class Settings:
 @dataclass
 class Match:
     call: dict[str, Any]
-    how: str  # "number" or "name"
+    how: str  # "number", "forwarded" (a number our call to them was passed on to) or "name"
     score: float = 1.0
 
 
@@ -185,6 +185,14 @@ def _identity(phone: str, rules: DialRules) -> str | None:
         return number_identity(phone, rules)
     except ValueError:
         return None
+
+
+def forwarded_numbers(call: dict[str, Any]) -> list[str]:
+    """The numbers a call was passed on to, as far as the signalling said: the
+    targets the PBX followed, the one the network named, the line that answered."""
+    found = (call.get("schedule") or {}).get("forwarded") or {}
+    network = found.get("network") or {}
+    return [n for n in [*(found.get("pbx") or []), network.get("to"), found.get("answered_as")] if n]
 
 
 DIALLED_STATUSES = {"dialing", "ringing", "connected", "finished", "not_answered"}
@@ -231,6 +239,10 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
         for call in candidates:
             if _identity(call["phone"], rules) == rang_from:
                 return Match(call, "number")
+        # A place that forwards its line rings back from where the call ended up.
+        for call in candidates:
+            if rang_from in (_identity(number, rules) for number in forwarded_numbers(call)):
+                return Match(call, "forwarded")
 
     # One score per place rung, however many times it was rung.
     best: dict[str, tuple[float, dict[str, Any]]] = {}
