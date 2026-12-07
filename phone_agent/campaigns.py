@@ -224,6 +224,18 @@ def first_dialled_at(call: dict[str, Any]) -> float | None:
     return min(float(first), last) if first and last else last
 
 
+def dialled_before(call: dict[str, Any], arrived: float | None) -> float | None:
+    """The last time this call went out before an incoming call arrived: what
+    the caller can be returning. An attempt made after they rang isn't it."""
+    last = dialled_at(call)
+    if arrived is None or last is None or last <= arrived:
+        return last
+    schedule = call.get("schedule") or {}
+    times = [float(a["at"]) for a in schedule.get("attempts") or [] if a.get("at")]
+    earlier = [at for at in times if at <= arrived]
+    return max(earlier) if earlier else first_dialled_at(call)
+
+
 def _by_name(candidates: list[dict[str, Any]], organisation: str, rules: DialRules,
              settings: Settings) -> tuple[float, dict[str, Any]] | None:
     """The one place among these that the name given fits, with its score."""
@@ -246,9 +258,10 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
                    settings: Settings, arrived: float | None = None) -> Match | None:
     """The outgoing call of this campaign that an incoming call belongs to, or
     None. calls: the campaign's calls, any order. Only calls that were dialled:
-    where a place was rung more than once, the one dialled last. arrived: when
-    the incoming call came in. A call first dialled after that can't be what
-    it returns, though by the time this runs it may have gone out."""
+    where a place was rung more than once, the one dialled last before the
+    incoming call. arrived: when the incoming call came in. A call first
+    dialled after that can't be what it returns, though by the time this runs
+    it may have gone out."""
     if never_rings_back(organisation, settings.never):
         return None
     candidates = []
@@ -266,7 +279,9 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
         except ValueError:
             continue
         candidates.append(call)
-    candidates.sort(key=dialled_at, reverse=True)
+    # Newest first, by the attempt the caller can have heard: a retry that
+    # went out after they rang doesn't put its call in front.
+    candidates.sort(key=lambda call: dialled_before(call, arrived), reverse=True)
 
     rang_from = _identity(caller, rules)
     if rang_from:
@@ -305,22 +320,53 @@ def what_they_said(answers: dict[str, str], questions=()) -> dict[str, str]:
     return said
 
 
-def answered_on_callbacks(call: dict[str, Any], said: dict[str, str] | None = None) -> set[str]:
+def by_number(how: str | None, score: float | None = None) -> bool:
+    """Was a callback tied to its call by a number alone: the one dialled, or
+    the one place it was forwarded to? A match that needed the name the caller
+    gave is a caller's word for who they are."""
+    return how == "number" or (how == "forwarded" and score is None)
+
+
+def answered_on_callbacks(call: dict[str, Any], said: dict[str, str] | None = None,
+                          how: str | None = None, score: float | None = None) -> tuple[set[str], set[str]]:
     """Names of the campaign's questions that someone ringing back about this
-    call answered. said: a callback not attached to the call yet."""
-    backs = [back.get("said") or {} for back in (call.get("links") or {}).get("callbacks") or []] + [said or {}]
-    return {name.removeprefix(CAMPAIGN_PREFIX) for back in backs for name in back if name.startswith(CAMPAIGN_PREFIX)}
+    call answered: (from the number, by name only). The second set is what a
+    caller who only named the business said, less what the first has. said,
+    how, score: a callback not attached to the call yet."""
+    backs = [(back.get("said") or {}, by_number(back.get("how"), back.get("score")))
+             for back in (call.get("links") or {}).get("callbacks") or []]
+    if said:
+        backs.append((said, by_number(how, score)))
+    sets: dict[bool, set[str]] = {True: set(), False: set()}
+    for words, numbered in backs:
+        sets[numbered] |= {name.removeprefix(CAMPAIGN_PREFIX) for name in words if name.startswith(CAMPAIGN_PREFIX)}
+    return sets[True], sets[False] - sets[True]
 
 
-def open_questions(call: dict[str, Any], said: dict[str, str] | None = None) -> dict[str, str]:
-    """The call's questions nobody has answered: not on the call, and not on a
-    callback under the same name. Names are all there is to go by: no model
-    reads what a caller said to decide whether it answers something else, so a
-    campaign question closes a call's question only when both have one name."""
+def unanswered(call: dict[str, Any]) -> dict[str, str]:
+    """The call's questions it didn't get an answer to itself."""
     answers = call.get("answers") or {}
-    later = answered_on_callbacks(call, said)
     return {name: text for name, text in ((call.get("brief") or {}).get("questions") or {}).items()
-            if not is_real_answer(str(answers.get(name) or "")) and name not in later}
+            if not is_real_answer(str(answers.get(name) or ""))}
+
+
+def open_questions(call: dict[str, Any], said: dict[str, str] | None = None,
+                   how: str | None = None, score: float | None = None) -> dict[str, str]:
+    """The call's questions nobody has answered: not on the call, and not on a
+    callback from the number that was rung, under the same name. Names are all
+    there is to go by: no model reads what a caller said to decide whether it
+    answers something else, so a campaign question closes a call's question
+    only when both have one name. A callback matched by the name the caller
+    gave closes nothing: anyone can ring in and name a business."""
+    later, _ = answered_on_callbacks(call, said, how, score)
+    return {name: text for name, text in unanswered(call).items() if name not in later}
+
+
+def answered_unverified(call: dict[str, Any]) -> list[str]:
+    """Open questions that a caller matched by name only gave an answer to:
+    still open, with something to read on the callback."""
+    _, named = answered_on_callbacks(call)
+    return sorted(name for name in open_questions(call) if name in named)
 
 
 RETURNING = """
@@ -329,13 +375,14 @@ They rang back after your earlier call and reached {owner}'s answering assistant
 in your opening."""
 
 
-def return_brief(original: dict[str, Any], said: dict[str, str], owner: str) -> Brief | None:
+def return_brief(original: dict[str, Any], said: dict[str, str], owner: str,
+                 how: str | None = None, score: float | None = None) -> Brief | None:
     """The brief for ringing back the place a callback came from: the original
     brief with its still-open questions. The caller's words go in caller_said,
     a field of their own: the context stays what the owner's side wrote, and
     nothing a caller said is ever joined to it. None when the original call
     and the callbacks to it leave nothing open."""
-    remaining = open_questions(original, said)
+    remaining = open_questions(original, said, how, score)
     if not remaining:
         return None
     brief = dict(original["brief"])

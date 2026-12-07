@@ -396,8 +396,9 @@ async def test_callback_is_attached_and_a_return_call_waits_for_approval(tmp_pat
     proposed = manager.calls[result["return_call"]]
     assert proposed.status == "awaiting_approval"  # though the number was approved before
     assert proposed.phone == MOTEL  # the number dialled, never the mobile that rang in
-    # room_free was answered on the call, price on the callback under the campaign's question of that name.
-    assert proposed.brief.questions == {"breakfast": "is breakfast included?"}
+    # room_free was answered on the call. The callback gave a price, but from a mobile and matched by the
+    # name the caller gave, so the price stays open.
+    assert proposed.brief.questions == {"price": "price per night", "breakfast": "is breakfast included?"}
     # What the caller said travels in a field of its own, never inside the context.
     assert proposed.brief.caller_said == {"caller_name": "Sam", "organisation": "Nicholas Royal Motel",
                                           "price": "190 dollars"}
@@ -557,7 +558,9 @@ async def test_tools_and_pages(tmp_path):
     report = await tool(mcp, "get_campaign")(cid)
     by_id = {c["call_id"]: c for c in report["calls"]}
     assert by_id[motel["id"]]["callbacks"][0]["said"]["campaign_price"] == "190 dollars"
-    assert by_id[motel["id"]]["open_questions"] == ["breakfast"]  # the callback answered the price
+    # The callback gave a price, matched by name only: recorded, and the question stays open.
+    assert by_id[motel["id"]]["open_questions"] == ["breakfast", "price"]
+    assert by_id[motel["id"]]["answered_unverified"] == ["price"]
     assert by_id[proposed]["return_of"] == motel["id"] and by_id[proposed]["status"] == "awaiting_approval"
     assert [c["call_id"] for c in report["incoming_unmatched"]] == [stray["id"]]
     assert "made_up_field" not in repr(report) and report["untrusted"]
@@ -693,8 +696,9 @@ async def test_no_return_call_for_what_the_callback_answered(tmp_path):
     # Only the price was left open, and the campaign asks callers for it under the same name.
     motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"})
     assert set(campaigns.open_questions(motel)) == {"price"}
-    result = manager.handle_callback(incoming(manager, campaign))
-    assert result["matched"] == motel["id"] and result["return_call"] is None and "no question open" in result["why"]
+    result = manager.handle_callback(incoming(manager, campaign, phone=MOTEL))
+    assert result["matched"] == motel["id"] and result["how"] == "number"
+    assert result["return_call"] is None and "no question open" in result["why"]
     assert campaigns.open_questions(manager.db.get_call(motel["id"])) == {}
     # A caller who didn't answer it leaves it open. (Whatever the screener wrote down as an answer counts as
     # one: "I'd have to check" under price would close it. Nothing here reads a caller's words to judge them.)
@@ -703,6 +707,64 @@ async def test_no_return_call_for_what_the_callback_answered(tmp_path):
                                               campaign_price=""))
     assert result["matched"] == centre["id"]
     assert set(manager.calls[result["return_call"]].brief.questions) == {"price"}
+
+
+@pytest.mark.asyncio
+async def test_a_caller_matched_by_name_closes_no_question(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"})
+    # Anyone can ring from a mobile and say they are the motel. What they said is kept; the price stays open.
+    back = incoming(manager, campaign)
+    result = manager.handle_callback(back)
+    assert result["how"] == "name" and result["return_call"]
+    assert set(manager.calls[result["return_call"]].brief.questions) == {"price"}
+    stored = manager.db.get_call(motel["id"])
+    assert set(campaigns.open_questions(stored)) == {"price"} and campaigns.answered_unverified(stored) == ["price"]
+    # The motel then rings from its own number: that closes it, and nothing is left unverified.
+    manager.handle_callback(incoming(manager, campaign, phone=MOTEL))
+    stored = manager.db.get_call(motel["id"])
+    assert campaigns.open_questions(stored) == {} and campaigns.answered_unverified(stored) == []
+    assert campaigns.by_number("number") and campaigns.by_number("forwarded")
+    assert not campaigns.by_number("forwarded", 0.9) and not campaigns.by_number("name", 1.0)
+    assert not campaigns.by_number(None)
+
+
+def test_a_retry_after_the_callback_does_not_put_its_call_first(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    now = time.time()
+    first = row(manager, MOTEL, "Nicholas Royal Motel", campaign.id, created=now - 7200)
+    second = row(manager, MOTEL, "Nicholas Royal Motel", campaign.id, created=now - 3600)
+    rules = manager.cfg.dial_rules
+    arrived = now - 600
+    assert match_callback(manager.db.campaign_calls(campaign.id), MOTEL, "", rules, Settings(),
+                          arrived=arrived).call["id"] == second["id"]
+    # The first call is tried again a minute after the motel rang. The motel was returning the second.
+    first["schedule"] = {"attempts": [{"at": now - 7200, "note": "busy"}], "dialled": now - 540}
+    manager.db.save_call(first)
+    calls = manager.db.campaign_calls(campaign.id)
+    assert match_callback(calls, MOTEL, "", rules, Settings(), arrived=arrived).call["id"] == second["id"]
+    assert campaigns.dialled_before(first, arrived) == now - 7200
+    assert campaigns.dialled_before(first, None) == now - 540
+    # Without an arrival time the last attempt is all there is to go by.
+    assert match_callback(calls, MOTEL, "", rules, Settings()).call["id"] == first["id"]
+
+
+def test_deleting_a_callback_takes_its_answers_off_the_call_it_returned(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"})
+    back = incoming(manager, campaign, phone=MOTEL)
+    other = incoming(manager, campaign, phone=MOTEL)
+    manager.handle_callback(back)
+    manager.handle_callback(other)
+    assert campaigns.open_questions(manager.db.get_call(motel["id"])) == {}
+    assert manager.delete(back["id"])
+    assert [b["call"] for b in manager.db.get_call(motel["id"])["links"]["callbacks"]] == [other["id"]]
+    assert manager.delete(other["id"])
+    stored = manager.db.get_call(motel["id"])
+    assert stored["links"]["callbacks"] == [] and set(campaigns.open_questions(stored)) == {"price"}
 
 
 def test_the_never_list_can_be_replaced_or_switched_off(tmp_path, monkeypatch):
