@@ -18,7 +18,7 @@ Most of the entries below came out of two code reviews on 5 December 2026.
 
 ## Campaigns and callbacks
 
-**A matched callback is not a verified caller.** A callback is tied to a call by the number it came from or by the business name the caller gave. Caller ID can be forged and business names are public, so someone else can get their words attached to a real call. They are stored and shown as a caller's words, a return call needs the owner's approval, and it only ever dials the number dialled before. The pages don't yet say "matched by number" or "matched by name" next to a callback.
+**A matched callback is not a verified caller.** A callback is tied to a call by the number it came from, by a number that call was forwarded to, or by the business name the caller gave. Caller ID can be forged and business names are public, so someone else can get their words attached to a real call. They are stored and shown as a caller's words, a return call needs the owner's approval, and it only ever dials the number dialled before. Only the incoming call's own page says how it was matched; the page of the call it was attached to doesn't.
 
 **The return-call limits are per day, and their names don't say so.** `CALLBACK_RETURNS_PER_CALL=1` means one return call per original call in any 24 hours, not one ever.
 
@@ -33,6 +33,8 @@ Most of the entries below came out of two code reviews on 5 December 2026.
 **What the caller said still reaches the model on a return call.** It is kept in a field of its own (`caller_said`), flattened to one line per item, and shown in a marked section apart from the owner's context. That stops a caller's words from posing as part of the brief. It does not stop a model from being swayed by them. What holds is outside the model: the owner approves the call, and it dials only the original number.
 
 ## During a call
+
+**Forward tracking has not seen a forwarded call.** What a call's `forwarded` holds was worked out from Asterisk's source and tested against made-up events. The first version read the wrong field and filed six calls as answered by our own number; that is fixed, but whether a given carrier sends `181`, a Diversion header or an asserted identity is unknown until a call shows it. On PJSIP the network's count is 1 however far the call went.
 
 **Keypad tones can be cut short.** Without AMI, keys are pressed as tones in the audio. When a spoken line is queued behind them, the whole queue becomes interruptible, tones included, and a menu that keeps talking can pause one in the middle. With AMI set up this doesn't arise.
 
