@@ -89,3 +89,21 @@ async def test_intro_pause_still_asks_when_they_stay_quiet(tmp_path, monkeypatch
     session._say = say
     assert await session._follow_intro() is False
     assert said == ["Are you selling real trees this year?"]
+
+
+async def test_a_hello_over_our_line_is_not_answered_again_while_they_talk(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_mod, "INTRO_PAUSE_SECONDS", 0.2)
+    call = make_call(tmp_path)
+    session = CallSession(call, None, None, FakeSpeech(), PreparedQuestion(),
+                          max_call_seconds=60, hold_timeout_seconds=30, barge_in=False)
+    session.segmenter._in_speech = True  # "I'm after Glenn, please" has begun
+
+    async def they_finish():
+        await asyncio.sleep(0.6)
+        session.segmenter._in_speech = False
+        session.utterances.put_nowait((bytes(6400), None))
+
+    finishing = asyncio.create_task(they_finish())
+    assert await session._after_stale_hello() == (bytes(6400), None)  # their words, not "say it again"
+    await finishing
+    assert await session._after_stale_hello() is None  # quiet: they didn't hear us

@@ -899,8 +899,7 @@ class CallSession:
                     # "Hello?" said over our line: it answers them, unless they didn't
                     # catch it and stay quiet afterwards; then ask again, briefly.
                     log.info("call %s: stale 'hello' already answered by our line", call.id)
-                    await self._wait_drained(timeout=30)
-                    more = await self._next_utterance(timeout=INTRO_PAUSE_SECONDS)
+                    more = await self._after_stale_hello()
                     if more is None:
                         pending_event = (
                             "They said 'Hello?' while you were talking and have been quiet since: they "
@@ -1181,6 +1180,20 @@ class CallSession:
             if not pending.done():
                 pending.cancel()
                 await settle([pending], f"call {call.id} first question")
+
+    async def _after_stale_hello(self):
+        """What they say once our line has played out, or None if they stay quiet.
+        A sentence they have begun as the pause runs out is waited for: on
+        7 December a caller was two words into "I'm after Glenn, please" when
+        it ran out, was greeted a second time, and then got the reply to
+        their sentence straight after it."""
+        await self._wait_drained(timeout=30)
+        more = await self._next_utterance(timeout=INTRO_PAUSE_SECONDS)
+        waited = 0.0
+        while more is None and self.segmenter.in_speech and waited < MID_SENTENCE_MAX_SECONDS:
+            more = await self._next_utterance(0.25)
+            waited += 0.25
+        return more
 
     async def _ask_after_intro(self, pending: asyncio.Task) -> bool:
         call = self.call
