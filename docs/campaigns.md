@@ -185,7 +185,7 @@ Problems that are known and not fixed are in [known problems](known-problems.md#
 
 ## Not done yet
 
-- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. On 7 December I rang in from an internal extension as one of the businesses, after its call had gone out: the call was matched by name ("Aussie Trucks", as Whisper heard it, against "Aussie Trax", score 0.75), the answers were attached and a return call waited for approval. No callback from a business has gone through it yet.
+- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. On 7 December I rang in from an internal extension as one of the businesses, after its call had gone out: the call was matched by name (Whisper heard the last word of the name as a different word that sounds the same; score 0.75), the answers were attached and a return call waited for approval. Both test calls are written up in [Ringing back](stories/ringing-back.md), with the firm's name replaced by an invented one: they were staged, and no business said any of it. No callback from a business has gone through it yet.
 - The name match is plain string similarity. A business that answers with a different trading name than the one written in `callee` won't match by name.
 - A single-word name ("Umoona" for "Umoona Opal Mine & Museum") matches by number only.
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".
