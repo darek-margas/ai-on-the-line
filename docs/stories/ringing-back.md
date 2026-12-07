@@ -12,6 +12,15 @@ How campaigns work is in [Campaigns and callbacks](../campaigns.md). The short v
 
 ## First call: all five questions, and no match
 
+<p>
+<img src="../images/calls/ringing-back-first-1.png" width="720" alt="Staged callback, first call: transcript, part 1 of 3">
+<img src="../images/calls/ringing-back-first-2.png" width="720" alt="Staged callback, first call: transcript, part 2 of 3">
+<img src="../images/calls/ringing-back-first-3.png" width="720" alt="Staged callback, first call: transcript, part 3 of 3">
+</p>
+
+<details>
+<summary>The same transcript as text</summary>
+
 ```
 Agent:  Hi, Darek's assistant speaking. How can I help?
 Caller: Well I'm calling you back you called me and I'm from Sandy Point 4x4 Hire
@@ -41,6 +50,8 @@ Caller: Now thank you, that's it.
 Agent:  Thanks Jonathan, I've got everything noted for Darek. Have a great day, goodbye.
 ```
 
+</details>
+
 Three and a half minutes. Jenny asked the campaign's five questions in order and got an answer to each: what they offer, availability, total price and what it covers, bond and cancellation, who to ask for and when.
 
 I asked twice for the family's surname and the children's ages. Both are in the brief of the calls she places for this campaign, where the person on the other end is a business I chose to ring. Neither is in what she is given for incoming calls, so there was nothing to give. "I don't have the ages or surname in front of me" is true, which is why it holds when a caller pushes.
@@ -52,6 +63,14 @@ Then the part I hadn't planned. After the call the server looked for the outgoin
 ## Second call: "I'm with a customer"
 
 At 12:30 the scheduled call went out; it was answered and ended after fourteen seconds. At 13:13 I rang in again.
+
+<p>
+<img src="../images/calls/ringing-back-second-1.png" width="720" alt="Staged callback, second call: transcript, part 1 of 2">
+<img src="../images/calls/ringing-back-second-2.png" width="720" alt="Staged callback, second call: transcript, part 2 of 2">
+</p>
+
+<details>
+<summary>The same transcript as text</summary>
 
 ```
 Agent:  Hi, Darek's assistant speaking. How can I help?
@@ -68,6 +87,8 @@ Agent:  Thanks Jonathan. I've got [the number read back] for a call back in abou
 Caller: Yes, that's right now.
 Agent:  Perfect, thanks Jonathan. I'll pass that on to Darek, and I'll look for the call and ring you back if there's something to follow up. Have a good one.
 ```
+
+</details>
 
 A hundred seconds. She got one figure, asked what it included, and when the caller said he was busy she stopped asking. She took a time and a number, read the number back, and noted for me that the second half of it might have been misheard. She also noted that he called her Ian and that she let it pass.
 

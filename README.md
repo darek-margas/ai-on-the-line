@@ -72,11 +72,20 @@ On a call she places, Jenny can say what a person doing this by phone says all t
 
 When someone rings back, the assistant that answers my phone knows what the enquiry is about. Without a campaign it would take a message. With one, it says "thanks for calling back", asks the campaign's questions and records the answers. This is the middle of a staged call. I rang my own number and played a hire firm returning a missed call; the person, the price and the firm are made up:
 
+<p>
+<img src="docs/images/calls/ringing-back-excerpt-1.png" width="720" alt="Staged call: the caller is asked what the price includes, says he is with a customer, and is asked for a number and a time to ring back">
+</p>
+
+<details>
+<summary>The same transcript as text</summary>
+
 ```
 Agent:  Got it, around 250 a day. Does that include insurance and the mandatory fees, or is that the base rate?
 Caller: Hi Ian, you know what I'm with the customer at the moment I can't answer that many questions would you be able to call me back again?
 Agent:  No problem at all, Jonathan. I'll pass on that you're busy. Could I take the best number and a good time for Darek to ring you back?
 ```
+
+</details>
 
 After the caller hangs up, the server works out which call this one returns. Businesses ring back from whatever phone is nearest, so the number often doesn't match. Then the business name the caller gave is compared with the places that were rung; Whisper's spelling of the name I said differed from the written one by a word and still scored 0.75 against a threshold of 0.72. The answers are attached to the original call. If that call left questions open, a call back to the business is proposed and waits for my approval.
 
