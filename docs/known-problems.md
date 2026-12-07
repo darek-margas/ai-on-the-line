@@ -18,13 +18,11 @@ Most of the entries below came out of two code reviews on 5 December 2026.
 
 ## Campaigns and callbacks
 
-**A matched callback is not a verified caller.** A callback is tied to a call by the number it came from, by a number that call was forwarded to, or by the business name the caller gave. Caller ID can be forged and business names are public, so someone else can get their words attached to a real call. They are stored and shown as a caller's words, a return call needs the owner's approval, and it only ever dials the number dialled before. Only the incoming call's own page says how it was matched; the page of the call it was attached to doesn't.
+**A matched callback is not a verified caller.** A callback is tied to a call by the number it came from, by a number that call was forwarded to, or by the business name the caller gave. Caller ID can be forged and business names are public, so someone else can get their words attached to a real call. They are stored and shown as a caller's words, a return call needs the owner's approval, and it only ever dials the number dialled before. The pages say how each callback was matched.
 
 **The return-call limits are per day, and their names don't say so.** `CALLBACK_RETURNS_PER_CALL=1` means one return call per original call in any 24 hours, not one ever.
 
-**`CALLBACK_NEVER` can't be emptied.** Setting it to nothing brings back the built-in list. It can be replaced by another list, not switched off.
-
-**A one-word name is matched approximately.** The code comment says a single word has to be the callee's whole name. It is compared with the whole name by similarity, so a near spelling passes. That is wanted for what Whisper writes, and looser than the comment claims.
+**A one-word name is matched approximately.** It is compared with the callee's whole name by similarity, so a near spelling passes. That is wanted for what Whisper writes.
 
 **Adding a call to a campaign changes a call you already approved.** `add_to_campaign` works on a call that hasn't been dialled, approved or not. It appends the campaign's share list and the ring-back instruction. You approved that text on the campaign's page, not on the call's.
 

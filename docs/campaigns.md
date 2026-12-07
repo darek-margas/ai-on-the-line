@@ -71,17 +71,17 @@ The same brief goes to every caller. There is no "share more once the caller is 
 
 The matching is in [`phone_agent/campaigns.py`](../phone_agent/campaigns.py).
 
-Only calls that were actually dialled are considered. A call still waiting for its time or for approval can't be what someone is ringing back about, so it is never matched; where a place was rung more than once, the callback goes to the call dialled last.
+Only calls that were actually dialled are considered, and only those first dialled before the incoming call arrived. A call still waiting for its time or for approval can't be what someone is ringing back about, so it is never matched. Matching runs after the caller has hung up, and by then another call may have gone out; it isn't a candidate either. Where a place was rung more than once, the callback goes to the call dialled last.
 
 1. If the caller's number is one the campaign dialled, that call is the match.
-2. If it is a number one of the campaign's calls was forwarded to, that call is. This only works where the signalling named the number: a forward the PBX followed, a target the carrier gave, or the number it asserted for whoever answered. Nothing has matched this way on a real call yet.
+2. If it is a number one of the campaign's calls was forwarded to, that call is. This only works where the signalling named the number: a forward the PBX followed, a target the carrier gave, or the number it asserted for whoever answered. Nothing has matched this way on a real call yet. If calls to several different places were forwarded to that one number (an answering service that takes calls for three hire firms), the number doesn't say which: the name the caller gave has to pick one of them by the rule in step 3, or the callback stays unmatched.
 3. Otherwise the organisation the caller named is compared with each callee's name. It must score at least `CALLBACK_THRESHOLD` and lead the next-best place by `CALLBACK_MARGIN`. Two places that sound alike give no match.
 
 One word is not enough for a name match unless it is the callee's whole name: "a motel" matched the only motel in the campaign until a test caught it.
 
 Never matched: a caller naming a bank, a tax office, a telco or anything else on the `CALLBACK_NEVER` list, calls placed to such organisations, and calls placed to 13/1300/1800 numbers. Those don't ring back, and people pretending to be them do.
 
-A match attaches the caller's recorded answers to the original call. Only fixed fields travel: caller name, organisation, reason, message, callback number and the campaign's own questions. Incoming calls that matched nothing are listed separately on the campaign, so a callback from a business whose name didn't match is still there to read.
+A match attaches the caller's recorded answers to the original call. The call's page and the campaign's page say how each callback was matched; a match by name is marked as not verified. Only fixed fields travel: caller name, organisation, reason, message, callback number and the campaign's own questions. Incoming calls that matched nothing are listed separately on the campaign, so a callback from a business whose name didn't match is still there to read.
 
 ## The return call
 
@@ -118,7 +118,7 @@ The server adds it to the call's context:
 - only for what is still open after that, offer it, once. Never as an opening, never to end a call sooner, and not when everything has been answered;
 - say it is this same number, the one the call comes from, and give no other. With `CALLBACK_NUMBER` set the agent knows the digits, reads them out if asked, and puts them in a voicemail. The number is spoken digit by digit: Piper reads "5550" as five thousand five hundred and fifty, and Whisper heard "02" back as "0 to";
 - say the owner's assistant will pick up, and that they only need to say which business they are from and that they are returning the call. The business name is what the match is made on when they ring from another phone;
-- say until when: the campaign's last day, as "Saturday 12 December". A campaign that closes before nine in the morning is announced as ending the day before;
+- say until when: the hour the campaign closes, rounded down, as "1 pm on Saturday 12 December". A campaign that closes before nine in the morning is announced as ending the day before, without an hour;
 - a voicemail message ends with the same offer in one sentence.
 
 A call with caller ID hidden doesn't get the instruction: nobody can ring back a number they can't see. A call outside a campaign never gets it.
@@ -167,7 +167,7 @@ A proposed return call appears like any other call waiting for approval, with th
 | `CALLBACK_THRESHOLD` | `0.72` | How alike a named organisation and a callee must be, 0 to 1 |
 | `CALLBACK_MARGIN` | `0.12` | How far the best match must lead the second |
 | `CALLBACK_NAME_ALIASES` | empty | Names as Whisper hears them: `heard=written; heard=written` |
-| `CALLBACK_NEVER` | built-in list | Comma-separated organisations that are never matched. Replaces the list |
+| `CALLBACK_NEVER` | built-in list | Comma-separated organisations that are never matched. Replaces the list; `none` switches it off |
 | `CALLBACK_NEVER_NUMBER_TYPES` | `shared_cost,toll_free,premium` | Number types whose calls are never matched |
 | `CALLBACK_RETURNS_PER_CALL` | `1` | Return calls per original call, per day |
 | `CALLBACK_RETURNS_PER_CALLER` | `1` | Return calls one caller's number can cause, per day |
@@ -191,4 +191,5 @@ Problems that are known and not fixed are in [known problems](known-problems.md#
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".
 - A callback that comes in while its call is still on the line is attached to it, but no return call is proposed, then or later.
 - A call that has already been dialled can't be moved into a campaign.
-- A return call is proposed whenever the original call left questions open, also when the callback has just answered them in other words.
+- Whether a callback answered a call's open question is decided by name only. A campaign question called `price` closes the call's question `price`; `total_price` closes nothing, and the return call still asks. Give both the same name when you open the campaign. Whatever the screener wrote under that name counts as the answer, also "I'd have to check".
+- Handling one incoming call twice attaches it once and proposes one return call. Nothing replays calls today; this is there for when something does.

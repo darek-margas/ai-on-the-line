@@ -55,7 +55,8 @@ def open_one(manager, approved=True, **changes):
 # ---- matching ----
 
 def placed(manager, campaign):
-    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"})
+    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"},
+                questions={"price": "price per night", "room_free": "free?", "breakfast": "is breakfast included?"})
     centre = row(manager, VISITOR_CENTRE, "Hay Visitor Information Centre", campaign.id)
     return motel, centre
 
@@ -359,7 +360,11 @@ def test_last_day_for_ringing_back_as_it_is_said():
 
     zone = "Australia/Sydney"
     afternoon = datetime(2026, 12, 12, 13, 48, tzinfo=ZoneInfo(zone)).timestamp()
-    assert campaigns.until_spoken(afternoon, zone) == "Saturday 12 December"
+    assert campaigns.until_spoken(afternoon, zone) == "1 pm on Saturday 12 December"
+    morning = datetime(2026, 12, 12, 10, 5, tzinfo=ZoneInfo(zone)).timestamp()
+    assert campaigns.until_spoken(morning, zone) == "10 am on Saturday 12 December"  # not "until Saturday"
+    noon = datetime(2026, 12, 12, 12, 30, tzinfo=ZoneInfo(zone)).timestamp()
+    assert campaigns.until_spoken(noon, zone) == "12 pm on Saturday 12 December"
     early = datetime(2026, 12, 12, 6, 0, tzinfo=ZoneInfo(zone)).timestamp()
     assert campaigns.until_spoken(early, zone) == "Friday 11 December"  # nobody rings at six to beat a deadline
 
@@ -391,7 +396,8 @@ async def test_callback_is_attached_and_a_return_call_waits_for_approval(tmp_pat
     proposed = manager.calls[result["return_call"]]
     assert proposed.status == "awaiting_approval"  # though the number was approved before
     assert proposed.phone == MOTEL  # the number dialled, never the mobile that rang in
-    assert proposed.brief.questions == {"price": "price per night"}  # room_free was answered
+    # room_free was answered on the call, price on the callback under the campaign's question of that name.
+    assert proposed.brief.questions == {"breakfast": "is breakfast included?"}
     # What the caller said travels in a field of its own, never inside the context.
     assert proposed.brief.caller_said == {"caller_name": "Sam", "organisation": "Nicholas Royal Motel",
                                           "price": "190 dollars"}
@@ -551,7 +557,7 @@ async def test_tools_and_pages(tmp_path):
     report = await tool(mcp, "get_campaign")(cid)
     by_id = {c["call_id"]: c for c in report["calls"]}
     assert by_id[motel["id"]]["callbacks"][0]["said"]["campaign_price"] == "190 dollars"
-    assert by_id[motel["id"]]["open_questions"] == ["price"]
+    assert by_id[motel["id"]]["open_questions"] == ["breakfast"]  # the callback answered the price
     assert by_id[proposed]["return_of"] == motel["id"] and by_id[proposed]["status"] == "awaiting_approval"
     assert [c["call_id"] for c in report["incoming_unmatched"]] == [stray["id"]]
     assert "made_up_field" not in repr(report) and report["untrusted"]
@@ -562,6 +568,9 @@ async def test_tools_and_pages(tmp_path):
     original = client.get(f"/calls/{motel['id']}", headers=as_claude).text
     assert "They rang back" in original and "190 dollars" in original
     assert "matched by the business they named" in client.get(f"/calls/{back['id']}", headers=as_claude).text
+    # The call it was attached to, and the campaign, say how as well.
+    assert "matched by the business they named" in original and "not verified" in original
+    assert "by the business they named" in client.get(f"/campaigns/{cid}", headers=as_claude).text
     waiting = client.get(f"/calls/{proposed}", headers=as_owner).text
     assert "The server built this brief" in waiting and "not the one that rang in" in waiting
 
@@ -619,3 +628,89 @@ def test_a_callback_from_the_number_a_call_was_forwarded_to_is_matched(tmp_path)
     manager.db.save_call(centre)
     assert match(manager, campaign, MOTEL, "").how == "number"
     assert campaigns.forwarded_numbers({"schedule": {"forwarded": {"pbx": ["7998"], "answered_as": "x"}}}) == ["7998", "x"]
+
+
+def test_a_call_dialled_after_the_callback_came_in_is_not_what_it_returns(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    now = time.time()
+    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, created=now - 600)
+    calls = manager.db.campaign_calls(campaign.id)
+    rules = manager.cfg.dial_rules
+    # The motel's call went out ten minutes ago. Someone who rang in an hour ago isn't returning it.
+    assert match_callback(calls, MOTEL, "", rules, Settings(), arrived=now - 3600) is None
+    assert match_callback(calls, MOTEL, "", rules, Settings(), arrived=now - 60).call["id"] == motel["id"]
+    # A call that was retried counts from its first attempt.
+    motel["schedule"] = {"attempts": [{"at": now - 7200, "note": "busy"}], "dialled": now - 600}
+    manager.db.save_call(motel)
+    calls = manager.db.campaign_calls(campaign.id)
+    assert match_callback(calls, MOTEL, "", rules, Settings(), arrived=now - 3600).call["id"] == motel["id"]
+
+
+def test_a_number_several_places_forward_to_needs_the_name_to_say_which(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    desk = {"forwarded": {"hops": 1, "answered_as": MOBILE}}
+    hire = row(manager, "02 5550 0303", "Sandy Point 4x4 Hire", campaign.id)
+    tours = row(manager, "02 5550 0404", "Lakeside Tours", campaign.id)
+    for call in (hire, tours):
+        call["schedule"] = desk
+        manager.db.save_call(call)
+    # One answering service for both: the number alone can't say which of them is ringing.
+    assert match(manager, campaign, MOBILE, "") is None
+    assert match(manager, campaign, MOBILE, "the answering service") is None
+    found = match(manager, campaign, MOBILE, "Lakeside Tours")
+    assert found.call["id"] == tours["id"] and found.how == "forwarded"
+    # The same place rung twice is still one place.
+    again = row(manager, "02 5550 0404", "Lakeside Tours", campaign.id, created=time.time() + 5)
+    again["schedule"] = desk
+    manager.db.save_call(again)
+    tours["schedule"] = {}
+    hire["schedule"] = {}
+    manager.db.save_call(tours)
+    manager.db.save_call(hire)
+    assert match(manager, campaign, MOBILE, "").call["id"] == again["id"]
+
+
+@pytest.mark.asyncio
+async def test_the_same_incoming_call_handled_twice_is_attached_once(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    motel, _ = placed(manager, campaign)
+    back = incoming(manager, campaign)
+    first = manager.handle_callback(back)
+    second = manager.handle_callback(back)
+    assert first["return_call"] and second["return_call"] == first["return_call"]
+    assert "handled before" in second["why"]
+    assert [b["call"] for b in manager.db.get_call(motel["id"])["links"]["callbacks"]] == [back["id"]]
+    assert sum(c.links.get("return_of") == motel["id"] for c in manager.calls.values()) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_return_call_for_what_the_callback_answered(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager)
+    # Only the price was left open, and the campaign asks callers for it under the same name.
+    motel = row(manager, MOTEL, "Nicholas Royal Motel reception, Hay", campaign.id, answers={"room_free": "yes"})
+    assert set(campaigns.open_questions(motel)) == {"price"}
+    result = manager.handle_callback(incoming(manager, campaign))
+    assert result["matched"] == motel["id"] and result["return_call"] is None and "no question open" in result["why"]
+    assert campaigns.open_questions(manager.db.get_call(motel["id"])) == {}
+    # A caller who didn't answer it leaves it open. (Whatever the screener wrote down as an answer counts as
+    # one: "I'd have to check" under price would close it. Nothing here reads a caller's words to judge them.)
+    centre = row(manager, VISITOR_CENTRE, "Hay Visitor Information Centre", campaign.id, answers={"room_free": "no"})
+    result = manager.handle_callback(incoming(manager, campaign, phone=VISITOR_CENTRE, organisation="",
+                                              campaign_price=""))
+    assert result["matched"] == centre["id"]
+    assert set(manager.calls[result["return_call"]].brief.questions) == {"price"}
+
+
+def test_the_never_list_can_be_replaced_or_switched_off(tmp_path, monkeypatch):
+    from phone_agent.config import _never
+
+    assert _never("") is None and _never("  ") is None  # not set: the built-in list
+    assert _never("none") == () and _never(" None ") == ()
+    assert _never("bank, tax office") == ("bank", "tax office")
+    assert manager_for(tmp_path).callback_settings().never == campaigns.NEVER_RING_BACK
+    off = manager_for(tmp_path, callback_never=()).callback_settings()
+    assert off.never == () and not campaigns.never_rings_back("Riverina Community Bank", off.never)
