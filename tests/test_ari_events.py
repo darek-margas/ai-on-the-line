@@ -183,10 +183,13 @@ class Legs:
         return self.values.get((channel_id, name), "")
 
 
-async def forwarding(tmp_path, dialled, values, phone="0255500000", up=True):
+async def forwarding(tmp_path, dialled, values, phone="0255500000", up=True, own=""):
+    import dataclasses
+
     from tests.test_approval import BRIEF, manager_for
 
     manager, _ = manager_for(tmp_path)
+    manager.cfg = dataclasses.replace(manager.cfg, callback_number=own)
     manager.ari = Legs(values)
     call = manager.start_call(phone, BRIEF, run_at=time.time() + 3600)
     await manager._note_forwarding(call, dialled, up=up)
@@ -203,7 +206,7 @@ async def test_what_the_network_said_is_read_from_the_trunk_leg(tmp_path):
     found = await forwarding(tmp_path, dialled, {
         (t, "REDIRECTING(count)"): "1", (t, "REDIRECTING(from-num)"): "0255500000",
         (t, "REDIRECTING(to-num)"): "0491 570 156\n", (t, "REDIRECTING(reason)"): "cfnr",
-        (t, "CONNECTEDLINE(num)"): "+61491570156"})
+        (t, "CALLERID(num)"): "+61491570156"})
     assert found == {"hops": 1, "answered_as": "+61491570156",
                      "network": {"count": 1, "from": "0255500000", "to": "0491570156", "reason": "cfnr"}}
     text = forwarded_text(found)
@@ -216,7 +219,10 @@ async def test_nothing_is_recorded_for_a_call_that_went_straight_through(tmp_pat
     t = TRUNK["id"]
     # The connected line is the number we dialled, in the carrier's format.
     assert await forwarding(tmp_path, dialled, {(t, "REDIRECTING(count)"): "0",
-                                                (t, "CONNECTEDLINE(num)"): "+61255500000"}) is None
+                                                (t, "CALLERID(num)"): "+61255500000"}) is None
+    # Our own number on that leg is us, not whoever answered.
+    assert await forwarding(tmp_path, dialled, {(t, "CONNECTEDLINE(num)"): "0255509999",
+                                                (t, "CALLERID(num)"): "0255509999"}, own="02 5550 9999") is None
     assert await forwarding(tmp_path, None, {}) is None
 
     class Down:

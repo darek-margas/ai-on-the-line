@@ -89,8 +89,12 @@ class Ari:
         the leg: with PJSIP it is 1 however many times the call moved on, so
         it says "forwarded", not how far. "to" is there when the carrier named
         the target (a Diversion or History-Info header). "answered_as" is the
-        number the leg says it is connected to, which a carrier may set to
-        whoever picked up; the caller compares it with the number dialled."""
+        far party's number as the trunk leg has it: CALLERID(num) there, which
+        PJSIP replaces with the identity the carrier asserts in its replies
+        (P-Asserted-Identity) when the trunk trusts it. Until then it is the
+        number dialled, so the caller compares the two. Not CONNECTEDLINE: on
+        that leg it is our own number, which is what six calls on 7 December
+        were filed with."""
         clean = lambda value: re.sub(r"[^0-9A-Za-z+_]", "", value)[:32]  # it comes from their network
         found: dict = {}
         for channel_id in channel_ids:
@@ -102,7 +106,7 @@ class Ari:
                     if value and value != "unknown":
                         found[key] = value
             if "answered_as" not in found and not channel_id.endswith(";2"):
-                number = clean(await self.variable(channel_id, "CONNECTEDLINE(num)"))
+                number = clean(await self.variable(channel_id, "CALLERID(num)"))
                 if number:
                     found["answered_as"] = number
         return found or None

@@ -931,8 +931,9 @@ class CallManager:
             if up:
                 network = await asyncio.wait_for(self.ari.redirected(dialled.channels[:0:-1]), 5) or {}
                 answered_as = network.pop("answered_as", "")
-                # Only when it isn't the number we dialled, whatever its prefix.
-                if answered_as and dial_digits(answered_as)[-8:] != dial_digits(call.phone)[-8:]:
+                # Only when it is neither the number we dialled nor our own, whatever the prefix.
+                ours = {dial_digits(n)[-8:] for n in (call.phone, self.cfg.caller_id, self.cfg.callback_number) if n}
+                if dial_digits(answered_as)[-8:] not in ours | {""}:
                     found["answered_as"] = answered_as
                 if network:
                     found["network"] = network
