@@ -475,7 +475,7 @@ class CallManager:
         if original["status"] not in FINAL_STATUSES:
             result["why"] = "the original call hasn't ended yet"
             return result
-        brief = campaigns.return_brief(original, said, self.cfg.owner_name)
+        brief = campaigns.return_brief(original, said, self.cfg.owner_name, match.how, match.score)
         if brief is None:
             result["why"] = "that call and the callbacks to it leave no question open"
             return result
@@ -714,7 +714,8 @@ class CallManager:
             pass
 
     def delete(self, call_id: str) -> bool:
-        """Forget a call that has ended: its row, transcript and answers. A call
+        """Forget a call that has ended: its row, transcript and answers, and
+        what was copied from it to the call it returned. A call
         still waiting, queued or on the line can't be deleted; hang it up or
         reject it first. The PBX keeps its own recording."""
         call = self.calls.get(call_id)
@@ -722,6 +723,13 @@ class CallManager:
         # saves itself once more and would bring the deleted row back.
         if call is not None and not call.done.is_set():
             return False
+        # What a caller said was copied to the call they rang back about. It
+        # goes with their call, and the questions it closed are open again.
+        stored = self.db.get_call(call_id)
+        returned = ((stored or {}).get("links") or {}).get("callback_of")
+        if returned:
+            self._link(returned, lambda links: links.update(
+                callbacks=[b for b in links.get("callbacks") or [] if b.get("call") != call_id]))
         self.calls.pop(call_id, None)
         return self.db.delete_call(call_id) or call is not None
 

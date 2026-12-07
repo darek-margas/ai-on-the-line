@@ -414,6 +414,9 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                     incoming.append(entry)
                 continue
             entry["open_questions"] = sorted(campaigns.open_questions(call)) if call["status"] in FINAL_STATUSES else None
+            if campaigns.answered_unverified(call):
+                # Still open: the caller who answered was matched by the name they gave, nothing more.
+                entry["answered_unverified"] = campaigns.answered_unverified(call)
             if links.get("return_of"):
                 entry["return_of"] = links["return_of"]
             if links.get("callbacks"):
@@ -460,7 +463,9 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
     @mcp.tool(annotations=reads)
     async def get_campaign(campaign_id: str) -> dict:
         """A campaign with its calls: for each call placed, the questions still open and the callbacks matched to
-        it with what the caller said; and incoming calls taken while it was open that matched no call."""
+        it with what the caller said; and incoming calls taken while it was open that matched no call.
+        A callback closes a question only when it came from the number that was rung. answered_unverified lists
+        open questions that a caller matched by name alone gave an answer to: read it, don't rely on it."""
         campaign = manager.get_campaign(campaign_id)
         if campaign is None:
             return {"error": f"no campaign {campaign_id}"}
@@ -901,7 +906,9 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                             + (f"<div class='muted'>by {esc(matched_by(b['how'], b.get('score')))}</div>"
                                if b.get("how") else "") + "</div>"
                             for b in links.get("callbacks") or [])
-            still = ", ".join(sorted(campaigns.open_questions(c))) if c["status"] in FINAL_STATUSES else ""
+            loose = campaigns.answered_unverified(c)
+            still = ", ".join(name + (" (answered by an unverified caller)" if name in loose else "")
+                              for name in sorted(campaigns.open_questions(c))) if c["status"] in FINAL_STATUSES else ""
             placed += (f"<tr><td class='nowrap'>{when(c['created'])}</td>"
                        f"<td><a href='/calls/{c['id']}'>{esc(who_called(c))}</a>"
                        f"<div class='muted'>{esc(c['phone'])}{' · return call' if links.get('return_of') else ''}</div></td>"
