@@ -62,6 +62,11 @@ NO_DECISION = (
     "You put the callee on hold and rang {owner}, who answered but gave no clear answer and is no longer on the "
     "line. The callee is back with you. Tell them {owner} isn't available right now and ask whether you may continue."
 )
+GONE_BEFORE_JOINING = (
+    "You put the callee on hold and rang {owner}, who agreed to join and then hung up before being connected. "
+    "The callee is back with you and has not heard {owner}. Tell them {owner} isn't available right now and ask "
+    "whether you may continue."
+)
 TRY_HARDER = (
     "You put the callee on hold and asked {owner} privately. {owner} won't join the call and wants you to carry "
     "on yourself. The callee is back on the line with you. Tell them {owner} isn't available and carry on: "
@@ -99,48 +104,19 @@ def addressed(text: str, names: tuple[str, ...]) -> bool:
     return any(w in wanted for w in edge)
 
 
-LEAVE = re.compile(r"\b(leave|drop off|hang up on|get off) (the|this) (call|line|conversation)\b|\bleave us\b", re.I)
-QUIET = re.compile(r"\b(stay|be|keep) quiet\b|\bstop talking\b|\bquiet,? please\b|\bnot now\b", re.I)
-MYSELF = re.compile(r"\b(let|i'?ll|i will|i have to|i need to|i'?m going to|i gotta)\b[^.?!]{0,30}\b(leave|drop off|go)\b", re.I)
-
-
-NEGATION = re.compile(r"\b(don'?t|do not|not|never|no need|won'?t|wouldn'?t|shouldn'?t|can'?t|cannot|stop)\b", re.I)
-NEGATION_REACH = 30  # characters before a stock phrase in which a "don't" turns it round
-
-
 def plain(text: str) -> str:
     return (text or "").replace("\u2019", "'")  # Whisper writes don\u2019t as often as don't
 
 
-def stock_phrase(pattern: re.Pattern, text: str) -> bool:
-    """The phrase is there and nothing just before it negates it. "Don't put me
-    through" is not "put me through": anything negated goes to the model."""
-    found = False
-    for match in pattern.finditer(text):
-        if NEGATION.search(text[max(0, match.start() - NEGATION_REACH):match.start()]):
-            return False
-        found = True
-    return found
-
-
-def command(text: str, names: tuple[str, ...]) -> str | None:
-    """Commands handled here, before any model: "leave" (the agent stops
-    listening) and "quiet". Only when the agent was addressed by name. "Let me
-    drop off" is the owner leaving, the opposite, and is left to the model, as
-    is anything negated ("don't leave the call")."""
-    text = plain(text)
-    if not addressed(text, names):
-        return None
-    if stock_phrase(LEAVE, text) and not MYSELF.search(text):
-        return "leave"
-    if stock_phrase(QUIET, text):
-        return "quiet"
-    return None
-
-
 # The whole of what was said, once the words in LEAD and TAIL are taken off its
 # ends. Not a search: "before you put me through, tell me who is calling" has
-# the phrase in it and is no yes.
+# the phrase in it and is no yes, and "before you leave the call, tell me the
+# price" is not the agent being sent away.
+ASKING = r"((you can|you may|go ahead and|go ahead|just|please|can you|could you|would you) )*"
+LEAVE = re.compile(ASKING + r"((leave|drop off|get off|hang up on) (the|this) (call|line|conversation)"
+                   r"|leave us( to it| alone)?)( right now| now)?")
+QUIET = re.compile(ASKING + r"((stay |be |keep )?quiet|stop talking|not now)"
+                   r"( for (a|one) (moment|second|minute|sec|bit))?( right now| now)?")
 JOIN = re.compile(r"((you can|go ahead and|go ahead|just|please) )*"
                   r"(put me (through|on)|connect me|patch me( in| through)?|bring me in"
                   r"|i'?ll (take|join|talk|speak)( (it|in|the call|to them|with them|to him|to her))?)"
@@ -153,18 +129,39 @@ LEAD = {"yes", "yeah", "yep", "ok", "okay", "sure", "right", "alright", "fine", 
 TAIL = {"please", "thanks", "thank", "you", "then", "ok", "okay", "sorry"}
 
 
-def quick_decision(text: str, names: tuple[str, ...] = ()) -> str | None:
-    """The owner's answer when it is one of the stock phrases and nothing else.
-    Anything else goes to the model: a condition, a question, a negation, two
-    phrases at once. Joining puts the owner's voice in front of the callee, so
-    a doubt is not a yes. names: the agent's, which may open or close the line."""
+def core(text: str, names: tuple[str, ...] = ()) -> str:
+    """What was said without the politeness and the agent's name at its ends."""
     words = spoken_words(plain(text))
     called = {w for name in names for w in spoken_words(name)}
     while words and (words[0] in LEAD or words[0] in called):
         words.pop(0)
     while words and (words[-1] in TAIL or words[-1] in called):
         words.pop()
-    said = " ".join(words)
+    return " ".join(words)
+
+
+def command(text: str, names: tuple[str, ...]) -> str | None:
+    """Commands handled here, before any model: "leave" (the agent stops
+    listening) and "quiet". Only when the agent was addressed by name, and only
+    when the command is all that was said. "Let me drop off" is the owner
+    leaving, the opposite; "don't leave the call" and "before you leave the
+    call, tell me the price" have the words in them. All go to the model."""
+    if not addressed(text, names):
+        return None
+    said = core(text, names)
+    if LEAVE.fullmatch(said):
+        return "leave"
+    return "quiet" if QUIET.fullmatch(said) else None
+
+
+def quick_decision(text: str, names: tuple[str, ...] = ()) -> str | None:
+    """The owner's answer when it is one of the stock phrases and nothing else.
+    Anything else goes to the model: a condition, a question, a negation, two
+    phrases at once. Joining puts the owner's voice in front of the callee, so
+    a doubt is not a yes. names: the agent's, which may open or close the line."""
+    if "?" in text:
+        return None  # "Put me through?" is asking, and the words alone don't show it
+    said = core(text, names)
     if JOIN.fullmatch(said):
         return "join"
     return "try_harder" if HARDER.fullmatch(said) else None
@@ -559,6 +556,14 @@ class Handover:
                     return self._callee_gone()
                 if leg.gone:
                     break
+                # The owner said something else while it thought ("actually,
+                # don't connect me"). That is what counts, and it is next.
+                # Also while they are still saying it: the callee is on hold, so
+                # sound on this line is the owner and nobody else.
+                if stale(began, pcm, s.rate) or self._owner_spoke_again() or leg.segmenter.in_speech:
+                    log.info("call %s: the owner spoke again before a decision was read; the newer line decides",
+                             call.id)
+                    continue
             if decision == "join":
                 return JOINING
             if decision == "try_harder":
@@ -584,6 +589,13 @@ class Handover:
     async def _conference(self) -> str | None:
         s, call, leg = self.s, self.call, self.leg
         await leg.wait_said(10)
+        # Up to ten seconds went by. Nobody is announced to a line that has gone.
+        if s.hung_up:
+            return self._callee_gone()
+        if leg.gone:
+            log.info("call %s: the owner hung up before being connected", call.id)
+            call.notes.append(f"{self.owner} agreed to join and hung up before being connected.")
+            return self._event(GONE_BEFORE_JOINING)
         log.info("call %s: the owner joined the call", call.id)
         call.notes.append(f"{self.owner} joined the call.")
         s._frames.clear()

@@ -18,7 +18,9 @@ With `transfer_to` on a call, it can say "I'll bring Darek in, one moment" and d
    - "Tell them …": the agent goes back with that.
 4. No answer within `HANDOVER_ANSWER_SECONDS`, or an answer with no decision: the agent goes back with "not available right now, may I continue?".
 
-The stock phrases in step 3 are recognised in code only when they are all the owner said, give or take a "yes", a "please" or the agent's name at either end. "Don't put me through", "before you put me through, tell me who is calling" and "put me through, no wait, keep trying" are not a yes: they go to the model, which asks again if it is still unclear. Joining puts the owner's voice in front of the callee, so a doubtful answer never joins.
+The stock phrases in step 3 are recognised in code only when they are all the owner said, give or take a "yes", a "please" or the agent's name at either end. "Don't put me through", "before you put me through, tell me who is calling" and "put me through, no wait, keep trying" are not a yes: they go to the model, which asks again if it is still unclear. Joining puts the owner's voice in front of the callee, so a doubtful answer never joins. A line with a question mark in it is never a stock phrase: "put me through?" goes to the model. The same holds for "leave the call" and "quiet" once the owner has joined: "Jenny, before you leave the call, tell me the price" is a request, and the model gets it.
+
+Two more checks sit around the join. If the owner says something else while the model is still reading their previous line, or is still saying it when the model answers, that decision is dropped and the newer line decides. And once "put me through" is taken, the agent waits for what it was saying to the owner to finish, then looks again: if either side hung up in those seconds, nobody is announced.
 
 The model's answer is checked again before it is used. If either line hung up while it was thinking, that decides. In the three-way call an answer is dropped when the request has grown older than 15 seconds or the owner has said something newer in the meantime.
 
@@ -113,6 +115,7 @@ Then `place_call(..., transfer_to="desk")`. `get_status` lists the names. The ap
 
 ## Not done
 
+- Whoever answers the owner's phone gets the private briefing. The number is one the server was configured with, and a client can't name another, but an answered call says nothing about who picked up: someone else in the house, a forward, voicemail. Fine for a phone only the owner answers. Before this is used where the briefing holds account details and the phone is shared, it needs a check first, a spoken word or a key press.
 - Echo from the owner's speaker is caught by comparing words, not audio. It lowers the odds that the callee's words are taken for the owner's; it doesn't establish who spoke. A one-word line is never treated as an echo, and a two-word one only when both words match.
 - No call has gone through a real PBX. Mobile to mobile with family comes before any agency.
 - Whether the Internode trunk carries two channels at once for a mobile target is untested.

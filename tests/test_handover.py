@@ -387,6 +387,91 @@ def test_negated_stock_phrases_are_left_to_the_model():
     assert command("Jenny, not now", NAMES) == "quiet"
 
 
+# ---- findings from the second 7 December review ----
+
+def test_a_question_is_not_a_decision():
+    for text in ("Put me through?", "Connect me? Now?", "I'll take it?", "Keep trying?"):
+        assert quick_decision(text, NAMES) is None, text
+    assert quick_decision("Put me through.", NAMES) == "join"
+
+
+def test_leave_and_quiet_only_when_that_is_all_that_was_said():
+    for text in ("Jenny, before you leave the call, tell me the price.", "Jenny, when I leave the call, carry on",
+                 "Jenny, leave the call if they ask you to", "Jenny, don't leave us", "Jenny, why not now?",
+                 "Jenny, tell them to stop talking", "Jenny, is it quiet there?"):
+        assert command(text, NAMES) is None, text
+    for text in ("Jenny, leave the call.", "Jenny, leave the call now please.", "Okay Jenny, you can leave us to it",
+                 "Please drop off the line, Jenny", "Jenny, could you leave the call?"):
+        assert command(text, NAMES) == "leave", text
+    for text in ("Jenny, quiet please", "Jenny, be quiet for a moment", "Stop talking, Jenny", "Jenny, quiet"):
+        assert command(text, NAMES) == "quiet", text
+
+
+@pytest.mark.asyncio
+async def test_owner_who_hangs_up_while_being_put_through_is_not_announced(tmp_path, loud_is_speech, monkeypatch):
+    from phone_agent import handover
+
+    speech = Speech(callee=["Can I speak to the account holder?"], owner=["Put me through."])
+    dialog = Dialog()
+    waiting = asyncio.Event()
+
+    async def slow(self, timeout):
+        waiting.set()
+        await asyncio.sleep(1.0)  # the last of the briefing is still being said
+
+    monkeypatch.setattr(handover.OwnerLeg, "wait_said", slow)
+    manager, server, pbx, call = await start(tmp_path, speech, dialog)
+    try:
+        await until(lambda: pbx.owner is not None, what="the owner being rung")
+        await until(lambda: said(call, "agent", "[privately to Alex]"), what="the briefing")
+        await asyncio.sleep(0.3)
+        pbx.owner.speak()
+        await asyncio.wait_for(waiting.wait(), 15)
+        pbx.owner.hang_up()
+        await asyncio.wait_for(call.done.wait(), 30)
+    finally:
+        server.close()
+    assert not said(call, "agent", "Alex's on the line now")
+    assert not any("joined the call" in n for n in call.notes)
+    assert any("hung up before being connected" in n for n in call.notes)
+    assert "agreed to join and then hung up" in dialog.events[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_newer_line_from_the_owner_overrides_a_decision_still_being_read(tmp_path, loud_is_speech):
+    speech = Speech(callee=["Can I speak to the account holder?"],
+                    owner=["Hmm, well, I suppose so.", "Actually, tell them I'm in a meeting."])
+    dialog = Dialog()
+    asked = asyncio.Event()
+
+    async def turn(brief, transcript, answers, notes=None, heard=None):
+        dialog.briefings.append(heard)
+        if heard is None:
+            return {"say": "They want the account holder. Shall I put you through?", "decision": "unclear",
+                    "message": ""}
+        if "suppose" in heard:
+            asked.set()
+            await asyncio.sleep(1.5)  # the model reads a yes into it; the owner goes on talking
+            return {"say": "", "decision": "join", "message": ""}
+        return {"say": "", "decision": "tell_them", "message": "Alex is in a meeting"}
+
+    dialog.briefing_turn = turn
+    manager, server, pbx, call = await start(tmp_path, speech, dialog)
+    try:
+        await until(lambda: pbx.owner is not None, what="the owner being rung")
+        await until(lambda: said(call, "agent", "[privately to Alex]"), what="the briefing")
+        await asyncio.sleep(0.3)
+        pbx.owner.speak()
+        await asyncio.wait_for(asked.wait(), 15)
+        pbx.owner.speak()
+        await asyncio.wait_for(call.done.wait(), 30)
+    finally:
+        server.close()
+    assert not said(call, "agent", "Alex's on the line now")
+    assert not any("joined the call" in n for n in call.notes)
+    assert any("tell them: Alex is in a meeting" in n for n in call.notes)
+
+
 def test_a_request_that_waited_too_long_is_stale():
     second = bytes(16000 * 2)
     assert not handover.stale(100.0, second * 5, 16000, now=100.0 + 5 + handover.STALE_SECONDS - 1)
