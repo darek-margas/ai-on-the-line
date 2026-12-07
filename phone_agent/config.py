@@ -27,6 +27,27 @@ def _env(name: str, default: str | None = None) -> str:
     return value
 
 
+def _audio_rate(value: str) -> int:
+    """The rates both AudioSocket and the speech detector take. Another one used
+    to start fine and end every call at its first frame, filed as a hang-up."""
+    if value.strip() not in ("8000", "16000", "32000", "48000"):
+        raise RuntimeError(f"AUDIO_RATE must be 8000, 16000, 32000 or 48000, not {value!r}")
+    return int(value)
+
+
+def _bool(name: str, default: bool) -> bool:
+    """A yes/no setting. Anything that isn't clearly one or the other stops the
+    start: "yes" read as off once meant callers weren't told they were recorded."""
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    if value in ("true", "yes", "on", "1"):
+        return True
+    if value in ("false", "no", "off", "0"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, not {os.environ[name]!r}")
+
+
 def _host_port(value: str, default_port: int) -> tuple[str, int]:
     host, _, port = value.partition(":")
     return host, int(port or default_port)
@@ -134,6 +155,19 @@ class Config:
     email_from: str = ""
     email_calls: str = "inbound"  # "inbound" or "all"
     email_max_mb: float = 15.0  # bigger recordings are linked, not attached
+    # Campaigns and the callbacks that come in while one is open (campaigns.py). None of these is a
+    # secret: a threshold can be measured from outside. The limits are what stop guessing.
+    callbacks: bool = True  # match callbacks to calls and propose return calls
+    campaign_max_days: int = 14
+    callback_threshold: float = 0.72
+    callback_margin: float = 0.12
+    callback_aliases: dict = None  # as Whisper hears a name -> as it is written
+    callback_never: tuple = None  # organisations that never get a return call; None: the built-in list
+    callback_number: str = ""  # our number as a callee sees it, for "ring me back on ..."; empty: "this number"
+    callback_never_types: tuple = ("shared_cost", "toll_free", "premium")
+    callback_returns_per_call: int = 1
+    callback_returns_per_day: int = 5
+    callback_returns_per_caller: int = 1
     # The program that levels a call's recording (level.py); "off" to leave it to the PBX.
     leveller: str = "aotl-level"
     # Our own levelled copies (kept when the recordings mount is read-only): days to keep, 0 = for good.
@@ -149,7 +183,7 @@ class Config:
             http_port=int(_env("HTTP_PORT", "8090")),
             audiosocket_bind=_host_port(_env("AUDIOSOCKET_BIND", "0.0.0.0:9092"), 9092),
             audiosocket_advertise=_env("AUDIOSOCKET_ADVERTISE"),
-            audio_rate=int(_env("AUDIO_RATE", "16000")),
+            audio_rate=_audio_rate(_env("AUDIO_RATE", "16000")),
             ari_url=_env("ARI_URL").rstrip("/"),
             ari_user=_env("ARI_USER"),
             ari_password=_env("ARI_PASSWORD"),
@@ -176,7 +210,7 @@ class Config:
             max_concurrent_calls=int(_env("MAX_CONCURRENT_CALLS", "1")),
             max_call_seconds=int(_env("MAX_CALL_SECONDS", "480")),
             hold_timeout_seconds=int(_env("HOLD_TIMEOUT_SECONDS", "240")),
-            barge_in=_env("BARGE_IN", "true").lower() == "true",
+            barge_in=_bool("BARGE_IN", True),
             recordings_dir=_env("RECORDINGS_DIR", ""),
             api_token=_env("API_TOKEN", "").strip(),
             max_inbound_calls=int(_env("MAX_INBOUND_CALLS", "1")),
@@ -187,10 +221,10 @@ class Config:
             agent_name_variants=tuple(v.strip() for v in _env("AGENT_NAME_VARIANTS", "").split(",") if v.strip()),
             handover_to=_named(_env("HANDOVER_TO", "")),
             handover_answer_seconds=int(_env("HANDOVER_ANSWER_SECONDS", "30")),
-            export_spoken_credit=_env("EXPORT_SPOKEN_CREDIT", "true").lower() == "true",
+            export_spoken_credit=_bool("EXPORT_SPOKEN_CREDIT", True),
             credit_voice=_env("CREDIT_VOICE", "Jenny (Dioco)"),
-            screener_recording_notice=_env("SCREENER_RECORDING_NOTICE", "true").lower() == "true",
-            recording_notice=_env("RECORDING_NOTICE", "false").lower() == "true",
+            screener_recording_notice=_bool("SCREENER_RECORDING_NOTICE", True),
+            recording_notice=_bool("RECORDING_NOTICE", False),
             dial_rules=_dial_rules(),
             dial_hidden_endpoint=_hidden_endpoint(),
             inbound_dialog_llm=_env("INBOUND_DIALOG_LLM", "").strip(),
@@ -202,6 +236,17 @@ class Config:
             email_calls=_email_calls(),
             email_max_mb=float(_env("EMAIL_MAX_MB", "15")),
             leveller=_env("LEVELLER", "aotl-level").strip(),
+            callbacks=_bool("CALLBACKS", True),
+            campaign_max_days=int(_env("CAMPAIGN_MAX_DAYS", "14")),
+            callback_threshold=float(_env("CALLBACK_THRESHOLD", "0.72")),
+            callback_margin=float(_env("CALLBACK_MARGIN", "0.12")),
+            callback_aliases=_pairs(_env("CALLBACK_NAME_ALIASES", "")),
+            callback_never=_names(_env("CALLBACK_NEVER", "")),
+            callback_number=_env("CALLBACK_NUMBER", "").strip(),
+            callback_never_types=tuple(_names(_env("CALLBACK_NEVER_NUMBER_TYPES", "shared_cost,toll_free,premium")) or ()),
+            callback_returns_per_call=int(_env("CALLBACK_RETURNS_PER_CALL", "1")),
+            callback_returns_per_day=int(_env("CALLBACK_RETURNS_PER_DAY", "5")),
+            callback_returns_per_caller=int(_env("CALLBACK_RETURNS_PER_CALLER", "1")),
             levelled_keep_days=int(_env("LEVELLED_KEEP_DAYS", "0")),
             public_url=_env("PUBLIC_URL", f"http://localhost:{_env('HTTP_PORT', '8090')}").rstrip("/"),
             **_approval(),
@@ -216,6 +261,22 @@ def _named(value: str) -> dict:
         if sep and name.strip() and number.strip():
             named[name.strip().lower()] = number.strip()
     return named
+
+
+def _names(value: str) -> tuple | None:
+    """A comma-separated list; None when empty, which means "the default"."""
+    names = tuple(part.strip() for part in value.split(",") if part.strip())
+    return names or None
+
+
+def _pairs(value: str) -> dict:
+    """"tasman holiday pastor=Tasman Holiday Parks; nicolas=Nicholas"."""
+    pairs = {}
+    for part in value.split(";"):
+        heard, sep, written = part.partition("=")
+        if sep and heard.strip() and written.strip():
+            pairs[heard.strip()] = written.strip()
+    return pairs
 
 
 def _keep_warm(value: str) -> int:
@@ -268,7 +329,7 @@ def _dial_rules() -> DialRules:
     rules = DialRules(
         country=_env("DIAL_COUNTRY", defaults.country).strip().upper(),
         allow=allow,
-        allow_international=_env("DIAL_INTERNATIONAL", "false").lower() == "true",
+        allow_international=_bool("DIAL_INTERNATIONAL", False),
         local_area_code=_env("DIAL_LOCAL_AREA_CODE", "").strip(),
         extensions=_env("DIAL_EXTENSIONS", defaults.extensions).strip(),
         allow_pattern=_env("DIAL_ALLOW_PATTERN", "").strip(),

@@ -27,6 +27,10 @@ class DtmfFailed(RuntimeError):
 MAYBE_SENT = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
 
 
+class NotLoggedIn(RuntimeError):
+    """Logging in failed, so the action itself was never sent."""
+
+
 class Ami:
     def __init__(self, url: str, user: str, password: str):
         self.url = url
@@ -49,7 +53,11 @@ class Ami:
     async def _action(self, **fields: str) -> None:
         for attempt in range(2):
             if not self._logged_in:
-                await self._login()
+                try:
+                    await self._login()
+                except Exception as exc:
+                    # A timeout here is not a key that may have been pressed.
+                    raise NotLoggedIn(f"AMI login failed: {exc!r}") from exc
             text = await self._post(**fields)
             if "Response: Success" in text:
                 return

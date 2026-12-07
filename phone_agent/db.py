@@ -27,7 +27,21 @@ CREATE TABLE IF NOT EXISTS calls (
     ended REAL,
     error TEXT,
     schedule TEXT,                 -- JSON: run_at, calling-hours zone, approval, retries, attempts
-    sources TEXT                   -- JSON {question: [transcript line numbers]}
+    sources TEXT,                  -- JSON {question: [transcript line numbers]}
+    campaign TEXT,                 -- the campaign it was placed for, or was open when it came in
+    links TEXT                     -- JSON: callback_of, callbacks, return_of, return_for (campaigns.py)
+);
+CREATE TABLE IF NOT EXISTS campaigns (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    created REAL NOT NULL,
+    closes REAL NOT NULL,
+    questions TEXT,                -- JSON {name: question for a caller who fits the purpose}
+    may_share TEXT,                -- JSON list: on calls the agent places
+    incoming_share TEXT,           -- JSON list: with someone who rings in
+    approved REAL,
+    closed REAL
 );
 CREATE TABLE IF NOT EXISTS approved_numbers (
     number TEXT PRIMARY KEY,       -- as dialled (after the dialling rules)
@@ -36,7 +50,8 @@ CREATE TABLE IF NOT EXISTS approved_numbers (
 );
 """
 
-JSON_COLUMNS = ("brief", "answers", "notes", "transcript", "timings", "schedule", "sources")
+JSON_COLUMNS = ("brief", "answers", "notes", "transcript", "timings", "schedule", "sources", "links")
+CAMPAIGN_JSON = ("questions", "may_share", "incoming_share")
 PENDING = ("awaiting_approval", "scheduled")
 
 
@@ -52,16 +67,22 @@ class Database:
             self.conn.execute("ALTER TABLE calls ADD COLUMN timings TEXT")
         if "schedule" not in columns:  # databases from before 2026.11.2.0
             self.conn.execute("ALTER TABLE calls ADD COLUMN schedule TEXT")
+        if "campaign" not in columns:  # databases from before campaigns
+            self.conn.execute("ALTER TABLE calls ADD COLUMN campaign TEXT")
+            self.conn.execute("ALTER TABLE calls ADD COLUMN links TEXT")
         if "sources" not in columns:  # databases from before answer_sources
             self.conn.execute("ALTER TABLE calls ADD COLUMN sources TEXT")
         self.conn.commit()
 
     def fail_unfinished_calls(self) -> None:
         """At service start: calls that were live when it stopped can't be resumed.
-        Calls still waiting for approval or their time are picked up again."""
+        Calls still waiting for approval or their time are picked up again, and
+        so is one that was waiting for a free line: it is "queued" until the
+        moment it dials, so it never rang anyone."""
+        self.conn.execute("UPDATE calls SET status = 'scheduled' WHERE status = 'queued'")
         self.conn.execute(
             "UPDATE calls SET status = 'failed', error = 'service restarted' "
-            "WHERE status IN ('queued', 'dialing', 'ringing', 'connected')"
+            "WHERE status IN ('dialing', 'ringing', 'connected')"
         )
         self.conn.commit()
 
@@ -129,4 +150,52 @@ class Database:
 
     def recent_calls(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM calls ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        return [self._decode(r) for r in rows]
+
+    def calls_since(self, since: float) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM calls WHERE created > ? ORDER BY created DESC", (since,)).fetchall()
+        return [self._decode(r) for r in rows]
+
+    def update_links(self, call_id: str, change) -> bool:
+        """change(links) edits the dict in place. For a call that has ended:
+        a live call keeps its own copy and would write over this."""
+        row = self.conn.execute("SELECT links FROM calls WHERE id = ?", (call_id,)).fetchone()
+        if row is None:
+            return False
+        links = json.loads(row["links"]) if row["links"] else {}
+        change(links)
+        self.conn.execute("UPDATE calls SET links = ? WHERE id = ?", (json.dumps(links), call_id))
+        self.conn.commit()
+        return True
+
+    # Campaigns (campaigns.py)
+
+    def save_campaign(self, campaign: dict[str, Any]) -> None:
+        row = {k: json.dumps(v) if k in CAMPAIGN_JSON else v for k, v in campaign.items()}
+        cols = ", ".join(row)
+        marks = ", ".join("?" for _ in row)
+        self.conn.execute(f"INSERT OR REPLACE INTO campaigns ({cols}) VALUES ({marks})", tuple(row.values()))
+        self.conn.commit()
+
+    def _campaign(self, row: sqlite3.Row) -> dict[str, Any]:
+        campaign = dict(row)
+        for key in CAMPAIGN_JSON:
+            campaign[key] = json.loads(campaign[key]) if campaign[key] else ({} if key == "questions" else [])
+        return campaign
+
+    def get_campaign(self, campaign_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        return self._campaign(row) if row else None
+
+    def campaigns(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM campaigns ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        return [self._campaign(r) for r in rows]
+
+    def open_campaigns(self, now: float) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM campaigns WHERE closed IS NULL AND closes > ? ORDER BY created DESC", (now,)).fetchall()
+        return [self._campaign(r) for r in rows]
+
+    def campaign_calls(self, campaign_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM calls WHERE campaign = ? ORDER BY created", (campaign_id,)).fetchall()
         return [self._decode(r) for r in rows]

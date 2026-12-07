@@ -8,6 +8,7 @@ import logging
 import time
 
 import httpx
+import pytest
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -255,3 +256,17 @@ def test_a_slow_save_is_logged(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="phone_agent.calls"):
         session.call.changed()
     assert "saving took" in caplog.text
+
+
+async def test_a_timeout_while_logging_in_is_not_a_key_pressed(monkeypatch):
+    monkeypatch.setattr(ami_mod, "DIGIT_MS", 0)
+    monkeypatch.setattr(ami_mod, "GAP_SECONDS", 0)
+    ami = Ami("http://pbx.invalid/rawman", "u", "p")
+
+    async def post(**fields):
+        raise httpx.ReadTimeout("slow")  # the Login never came back: PlayDTMF was never sent
+
+    ami._post = post
+    with pytest.raises(DtmfFailed) as failed:
+        await ami.play_dtmf("PJSIP/x", "12")
+    assert failed.value.sent == 0

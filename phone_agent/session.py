@@ -515,6 +515,7 @@ class CallSession:
         self._unbroken = 0  # utterances in a row cut at the VAD's limit (see runs_on)
         self._interruptible = True
         self._speaking_line = ""  # what we're saying now (for the echo check)
+        self._odd_byte = b""  # half a sample left over from the last audio message
         self._overlapped_line: str | None = None
         self._speech_began = 0.0  # time.time() the current utterance started
         self._heard_over_us = False
@@ -625,7 +626,7 @@ class CallSession:
                   and time.monotonic() - self._hold_started > self.max_hold_seconds + DEADLINE_GRACE_SECONDS):
                 log.warning("call %s: still on hold past the limit, hanging up", call.id)
                 call.set_outcome("time_limit")
-            elif (time.monotonic() - self._started - self._hold_total()
+            elif (time.monotonic() - self._started - self._hold_credit()
                   > self.max_call_seconds + DEADLINE_GRACE_SECONDS):
                 log.warning("call %s: past the time limit and stuck in a turn, hanging up", call.id)
                 call.notes.append("Hung up at the time limit while waiting on speech or the LLM.")
@@ -672,7 +673,7 @@ class CallSession:
                 call.set_outcome("time_limit")
                 return
             # Time on hold is added back: a long queue mustn't use up the conversation.
-            remaining = self.max_call_seconds + self._hold_total() - (time.monotonic() - started)
+            remaining = self.max_call_seconds + self._hold_credit() - (time.monotonic() - started)
             if remaining <= 0:
                 if inbound:
                     await self._say(f"Sorry, I have to go now. I'll pass all this on to {call.owner}. Bye!")
@@ -822,7 +823,11 @@ class CallSession:
                 # Hold music with no gap in it never stops being "mid-sentence": it
                 # mustn't keep us here, or nothing notes that we're in a queue and the
                 # wait is charged as conversation.
-                while self.segmenter.in_speech and not runs_on(heard, self._unbroken):
+                # Nor may speech that restarts after every pause: past this the
+                # model gets a turn, which is where queues and recordings are told apart.
+                mid_until = time.monotonic() + 2 * MID_SENTENCE_MAX_SECONDS
+                while (self.segmenter.in_speech and not runs_on(heard, self._unbroken)
+                       and time.monotonic() < mid_until):
                     more = await self._next_utterance(timeout=MID_SENTENCE_MAX_SECONDS)
                     if more is None:
                         break
@@ -911,8 +916,7 @@ class CallSession:
                     # "Hello?" said over our line: it answers them, unless they didn't
                     # catch it and stay quiet afterwards; then ask again, briefly.
                     log.info("call %s: stale 'hello' already answered by our line", call.id)
-                    await self._wait_drained(timeout=30)
-                    more = await self._next_utterance(timeout=INTRO_PAUSE_SECONDS)
+                    more = await self._after_stale_hello()
                     if more is None:
                         pending_event = (
                             "They said 'Hello?' while you were talking and have been quiet since: they "
@@ -972,6 +976,9 @@ class CallSession:
                             "briefly invite them to go on, or gently repeat your last question in a few words."
                         )
 
+            # Asked now: the reply is spoken as it streams in, and once our line is
+            # in the transcript "a menu is playing" is no longer true of it.
+            menu_playing = self._menu_playing()
             turn = await self._turn_with_filler(event, they_spoke)
             if turn is SUPERSEDED:
                 self._superseded_event = event  # in case what follows is only noise
@@ -987,7 +994,9 @@ class CallSession:
                 turn.say = call.brief.opening_line
             if queue_line and (turn.say or turn.dtmf):
                 self._on_hold = False  # the model took it for a person
-            if turn.dtmf and not self._menu_playing():
+            if inbound:
+                turn.dtmf = ""  # nobody who rings us is a phone menu
+            if turn.dtmf and not menu_playing:
                 # Pressing keys at a person (who just said "hello") ends the call.
                 log.info("call %s: ignoring dtmf %r, no menu in progress", call.id, turn.dtmf)
                 turn.dtmf = ""
@@ -1082,18 +1091,21 @@ class CallSession:
         # question isn't a conversation, and it hears "Let me see." as the next answer.
         talking = self._introduced()
         filled = False
-        if they_spoke and talking and not self._filled_last_turn:
-            done, _ = await asyncio.wait({task}, timeout=FILLER_AFTER_SECONDS)
-            if not done and not self._frames and not self._streamed_at:
-                options = [f for f in FILLERS if f != self._last_filler]
-                self._last_filler = random.choice(options)
-                pcm = await self._tts(self._last_filler)
-                if not task.done() and not self._streamed_at:  # still nothing to say
-                    self._play(pcm, filler=True)
-                    log.info("call %s: filler %r while thinking", self.call.id, self._last_filler)
-                    filled = True
-        self._filled_last_turn = filled
+        # From here on the finally below owns the task: stopped or failing while
+        # the filler is prepared, it would otherwise run on and write to a call
+        # that has been wrapped up.
         try:
+            if they_spoke and talking and not self._filled_last_turn:
+                done, _ = await asyncio.wait({task}, timeout=FILLER_AFTER_SECONDS)
+                if not done and not self._frames and not self._streamed_at:
+                    options = [f for f in FILLERS if f != self._last_filler]
+                    self._last_filler = random.choice(options)
+                    pcm = await self._tts(self._last_filler)
+                    if not task.done() and not self._streamed_at:  # still nothing to say
+                        self._play(pcm, filler=True)
+                        log.info("call %s: filler %r while thinking", self.call.id, self._last_filler)
+                        filled = True
+            self._filled_last_turn = filled
             return await task
         except asyncio.CancelledError:
             if not self._superseded or asyncio.current_task().cancelling():
@@ -1195,6 +1207,20 @@ class CallSession:
             if not pending.done():
                 pending.cancel()
                 await settle([pending], f"call {call.id} first question")
+
+    async def _after_stale_hello(self):
+        """What they say once our line has played out, or None if they stay quiet.
+        A sentence they have begun as the pause runs out is waited for: on
+        7 December a caller was two words into "I'm after Glenn, please" when
+        it ran out, was greeted a second time, and then got the reply to
+        their sentence straight after it."""
+        await self._wait_drained(timeout=30)
+        more = await self._next_utterance(timeout=INTRO_PAUSE_SECONDS)
+        waited = 0.0
+        while more is None and self.segmenter.in_speech and waited < MID_SENTENCE_MAX_SECONDS:
+            more = await self._next_utterance(0.25)
+            waited += 0.25
+        return more
 
     async def _ask_after_intro(self, pending: asyncio.Task) -> bool:
         call = self.call
@@ -1370,7 +1396,8 @@ class CallSession:
             # database has the transcript anyway.
             log.info("call %s: STT %.0f ms (%d chars)", self.call.id, (time.monotonic() - t0) * 1000, len(text))
             log.debug("call %s: heard %r", self.call.id, text)
-        if text and overlapped_line and is_echo(text, overlapped_line):
+        if text and overlapped_line and (is_echo(text, overlapped_line)
+                                         or is_echo(text, self._as_spoken(overlapped_line))):
             log.info("call %s: echo of our own line, ignored", self.call.id)
             log.debug("call %s: echo was %r", self.call.id, text)
             text = ""
@@ -1409,6 +1436,15 @@ class CallSession:
     def _can_bring_owner(self) -> bool:
         return (self.bring_owner is not None and self.mode == "call"
                 and self.owner_attempts < handover.MAX_ATTEMPTS and self.call.brief.direction != "inbound")
+
+    def _hold_credit(self) -> float:
+        """Hold time that isn't counted against the call's length. At most
+        max_hold_seconds over the whole call: "one moment" every few minutes
+        would otherwise keep a call open for as long as the other side liked.
+        None on an incoming call, where the caller is the one saying it."""
+        if self.call.brief.direction == "inbound":
+            return 0.0
+        return min(self._hold_total(), float(self.max_hold_seconds))
 
     async def _say(self, text: str) -> None:
         """Start speaking as soon as the first sentence is rendered; the rest is
@@ -1479,6 +1515,12 @@ class CallSession:
         except TimeoutError:
             return None
 
+    def _as_spoken(self, line: str) -> str:
+        """The line as the voice said it (our number in words, respellings):
+        that is what comes back as echo, not what was written."""
+        spoken = getattr(self.speech, "spoken", None)
+        return spoken(line) if spoken else line
+
     async def _wait_drained(self, timeout: float) -> None:
         try:
             await asyncio.wait_for(self._drained.wait(), timeout)
@@ -1503,8 +1545,16 @@ class CallSession:
                     log.debug("call %s: ignoring AudioSocket kind %#x", self.call.id, kind)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+        except Exception as exc:
+            # Not a hang-up: say so, or the call is filed as one and nothing is logged.
+            log.exception("call %s: reading the PBX's audio failed", self.call.id)
+            self.call.error = self.call.error or f"Reading the audio failed: {exc!r}"
         finally:
             self.hung_up = True
+            # Nobody is listening: what was still to be said is dropped, so that
+            # nothing waits up to 30 s for it to finish playing.
+            self._frames.clear()
+            self._drained.set()
             self.utterances.put_nowait(HANGUP)
             self.side.put_nowait(("callee", handover.HANGUP, time.time()))
 
@@ -1565,6 +1615,11 @@ class CallSession:
 
     def _to_session_rate(self, kind: int, payload: bytes) -> bytes:
         rate = ass.AUDIO_RATES[kind]
+        # Samples are two bytes. A payload cut between them would shift every
+        # sample after it by a byte, which the detector hears as constant noise.
+        payload = self._odd_byte + payload
+        self._odd_byte = payload[len(payload) - len(payload) % 2:]
+        payload = payload[:len(payload) - len(payload) % 2]
         if rate != self._in_rate:
             log.info("call %s: receiving %d Hz audio (kind %#x)", self.call.id, rate, kind)
             self._in_rate = rate

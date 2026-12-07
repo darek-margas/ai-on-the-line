@@ -64,3 +64,23 @@ def test_login_refuses_a_body_far_larger_than_a_token():
     big = c.post("/login", data={"token": "x" * 20000})
     assert big.status_code == 413 and COOKIE not in big.cookies
     assert c.post("/login", data={"token": TOKEN}).status_code == 303  # an ordinary sign-in still works
+
+
+def test_a_form_from_another_site_is_refused_unless_it_carries_a_bearer_token():
+    c = client()
+    c.cookies.set(COOKIE, TOKEN)
+    elsewhere = {"Origin": "http://evil.example"}
+    assert c.post("/calls/x/approve").status_code == 200  # our own page, or a client that isn't a browser
+    assert c.post("/calls/x/approve", headers=elsewhere).status_code == 403
+    # A browser adds Basic for a proxy in front by itself: that is not a token of ours.
+    assert c.post("/calls/x/approve", headers=elsewhere | {"Authorization": "Basic dTpw"}).status_code == 403
+    assert c.post("/mcp", headers=elsewhere | {"Authorization": f"Bearer {TOKEN}"}).status_code == 200
+
+
+def test_with_no_token_set_another_site_still_cannot_post():
+    inner = Starlette(routes=[Route("/{path:path}", lambda r: PlainTextResponse("ok"), methods=["GET", "POST"])])
+    c = TestClient(TokenAuth(inner, ""), follow_redirects=False)
+    assert c.get("/").status_code == 200 and c.post("/test").status_code == 200
+    assert c.post("/test", headers={"Origin": "http://evil.example"}).status_code == 403
+    assert c.post("/test", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert c.post("/test", headers={"Origin": "http://testserver"}).status_code == 200

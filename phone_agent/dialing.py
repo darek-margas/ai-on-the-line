@@ -86,14 +86,28 @@ def _public_short(digits: str, region: str) -> bool:
 def is_extension(phone: str, rules: DialRules) -> bool:
     """An internal extension: matches DIAL_EXTENSIONS and isn't a public short
     number, which would otherwise skip approval and calling hours."""
+    if re.search(r"[^0-9 \t()+.\-/]", phone or ""):
+        return False  # "13 CABS" is not extension 13
     digits = dial_digits(phone)
     return bool(rules.extensions and re.fullmatch(rules.extensions, digits)
                 and not _public_short(digits, rules.country.upper()))
 
 
 def dial_digits(phone: str) -> str:
-    """The number as typed, down to digits and a leading +: "02 5550-1234" -> "0255501234"."""
-    return re.sub(r"[^\d+]", "", phone)
+    """The number as typed, down to digits and a leading +: "02 5550-1234" -> "0255501234".
+    ASCII digits only: \\d also matches the digits of other scripts, which the
+    emergency list doesn't know and the PBX can't dial."""
+    return re.sub(r"[^0-9+]", "", phone)
+
+
+def _only_a_number(phone: str) -> None:
+    """ValueError unless the text is a number and its usual punctuation. Letters
+    were dropped before: "13 CABS" became extension 13, and "030 123456 ext 78"
+    another subscriber's number, while the approval page showed the text."""
+    odd = re.findall(r"[^0-9 \t()+.\-/]", phone or "")
+    if odd:
+        raise ValueError(f"won't dial {phone!r}: write the number in digits only, without {odd[0]!r} "
+                         "(no words, no extension after it)")
 
 
 def normalize_number(phone: str, rules: DialRules | None = None) -> str:
@@ -106,6 +120,12 @@ def hides_number(phone: str, rules: DialRules | None = None) -> bool:
     """Whether this number is of a type we don't show our caller ID to, when the
     call doesn't say. Call centres log the number that rang."""
     rules = rules or DialRules()
+    return number_is_type(phone, rules, rules.hide_number_for)
+
+
+def number_is_type(phone: str, rules: DialRules, names) -> bool:
+    """Whether the number is of one of these types ("shared_cost", "toll_free",
+    ...). Never for an extension. ValueError as normalize_number."""
     number, full = _checked(phone, rules)
     if is_extension(number, rules):
         return False
@@ -113,7 +133,7 @@ def hides_number(phone: str, rules: DialRules | None = None) -> bool:
         kind = phonenumbers.number_type(phonenumbers.parse(full, rules.country.upper()))
     except phonenumbers.NumberParseException:
         return False  # allowed by DIAL_ALLOW_PATTERN only: type unknown
-    return any(kind in TYPES.get(name, set()) for name in rules.hide_number_for)
+    return any(kind in TYPES.get(name, set()) for name in names)
 
 
 def dial_string(phone: str, rules: DialRules | None = None, hide: bool = False) -> str:
@@ -154,6 +174,7 @@ def _normalize(phone: str, rules: DialRules) -> tuple[str, str]:
     """The number as the PBX gets it, and in full (the same, unless it was typed
     without its area code)."""
     region = rules.country.upper()
+    _only_a_number(phone)
     digits = dial_digits(phone)
     refuse = f"won't dial {phone!r}: the dialling rules allow {rules.describe()}"
     if not digits or _is_emergency(digits, region):
