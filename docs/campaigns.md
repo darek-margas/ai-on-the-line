@@ -74,7 +74,8 @@ The matching is in [`phone_agent/campaigns.py`](../phone_agent/campaigns.py).
 Only calls that were actually dialled are considered. A call still waiting for its time or for approval can't be what someone is ringing back about, so it is never matched; where a place was rung more than once, the callback goes to the call dialled last.
 
 1. If the caller's number is one the campaign dialled, that call is the match.
-2. Otherwise the organisation the caller named is compared with each callee's name. It must score at least `CALLBACK_THRESHOLD` and lead the next-best place by `CALLBACK_MARGIN`. Two places that sound alike give no match.
+2. If it is a number one of the campaign's calls was forwarded to, that call is. This only works where the signalling named the number: a forward the PBX followed, a target the carrier gave, or the number it asserted for whoever answered. Nothing has matched this way on a real call yet.
+3. Otherwise the organisation the caller named is compared with each callee's name. It must score at least `CALLBACK_THRESHOLD` and lead the next-best place by `CALLBACK_MARGIN`. Two places that sound alike give no match.
 
 One word is not enough for a name match unless it is the callee's whole name: "a motel" matched the only motel in the campaign until a test caught it.
 
@@ -184,7 +185,7 @@ Problems that are known and not fixed are in [known problems](known-problems.md#
 
 ## Not done yet
 
-- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. No real callback has gone through it yet.
+- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. On 7 December I rang in from an internal extension as one of the businesses, after its call had gone out: the call was matched by name ("Aussie Trucks", as Whisper heard it, against "Aussie Trax", score 0.75), the answers were attached and a return call waited for approval. No callback from a business has gone through it yet.
 - The name match is plain string similarity. A business that answers with a different trading name than the one written in `callee` won't match by name.
 - A single-word name ("Umoona" for "Umoona Opal Mine & Museum") matches by number only.
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".

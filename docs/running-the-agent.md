@@ -4,10 +4,10 @@ This is the container side: the image, the settings, speech, ports, connecting C
 
 ## The image
 
-CI builds `ghcr.io/darek-margas/ai-on-the-line` for every push to `main` (`latest`) and for every release. Releases are tagged `yyyy.mm.sequence.subsequence`, e.g. `2026.11.1.2`. Pin a release tag in `docker-compose.yml` if you don't want calls to change behaviour after a pull:
+CI builds `ghcr.io/darek-margas/ai-on-the-line` for every push to `main` (`latest`) and for every release. Releases are tagged by date, `yyyy.mm.dd`, with `.2`, `.3` and so on for further releases the same day, e.g. `2026.12.07`. Tags from November 2026 used a sequence number in place of the day. Pin a release tag in `docker-compose.yml` if you don't want calls to change behaviour after a pull:
 
 ```yaml
-    image: ghcr.io/darek-margas/ai-on-the-line:2026.11.1.2
+    image: ghcr.io/darek-margas/ai-on-the-line:2026.12.07
 ```
 
 To build from your own checkout instead, uncomment `build: .` in the compose file and run `docker compose up -d --build`. The container runs as uid 10001 and writes only to `./data`. Create that folder before the first start, or Docker creates it owned by root and the agent stops with "Can't write to /data":
@@ -193,6 +193,8 @@ With `RECORDINGS_DIR` set, the recording is attached as a WAV once it has been l
 
 Stopping a call that is already talking ends it as `finished` with outcome `hung_up_by_owner`.
 
+A call that was passed on before it was answered has `forwarded` in its result, and a line on its page and in the emailed report. It holds `hops`, the targets the PBX followed (`pbx`), what the far network reported (`network`: the forwarding number, the target and the reason, each only when given) and `answered_as`, the number the carrier asserts for whoever picked up when it isn't the one dialled. `hops` is a minimum, and no `forwarded` doesn't mean nobody forwarded the call: most networks do it without saying so. [The Asterisk guide](asterisk-freepbx.md) says where each part comes from.
+
 When Whisper, Piper or the model fails during a call, the other side hears a short apology before the line closes, and the outcome is `technical_failure`.
 
 Only live calls are kept in memory. A call that has ended is read from the database, so the call list survives restarts and doesn't grow the container's memory.
@@ -203,7 +205,7 @@ Only live calls are kept in memory. A call that has ended is read from the datab
 docker compose pull && docker compose up -d
 ```
 
-The call database gets new columns on start when a release needs them. Nothing has to be migrated by hand. Read the release notes for changed settings: 2026.11.1.1, for example, needed `DIAL_LOCAL_AREA_CODE` for 8-digit local numbers, and 2026.11.2.27 tightened the dialling rules and stops at start-up on a `CALL_HOURS` it can't read.
+The call database gets new columns on start when a release needs them. Nothing has to be migrated by hand. Read the release notes for changed settings: 2026.11.1.1 needed `DIAL_LOCAL_AREA_CODE` for 8-digit local numbers, 2026.11.2.27 tightened the dialling rules and stops at start-up on a `CALL_HOURS` it can't read, and 2026.12.07 stops at start-up on a yes/no setting that is neither (`BARGE_IN=maybe`) or an `AUDIO_RATE` other than 8000, 16000, 32000 or 48000.
 
 A call in progress is cut off by a restart and marked failed. Check `list_calls` first.
 
