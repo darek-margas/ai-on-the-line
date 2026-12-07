@@ -101,6 +101,16 @@ QUESTION_FILLER = set(
 )
 
 
+def matched_by(how: str | None, score: float | None = None) -> str:
+    """How a callback was tied to a call, for the pages. None of the three is
+    proof of who rang; the name is the weakest, and says so."""
+    if how == "number":
+        return "the number they rang from"
+    if how == "forwarded":
+        return "the number our call to them was forwarded to"
+    return f"the business they named (score {score}), not verified"
+
+
 def question_names(lines: list[str]) -> dict[str, str]:
     """'What is your favourite colour?' -> {'favourite_colour': '...'}; names stay unique."""
     questions: dict[str, str] = {}
@@ -435,7 +445,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             name: Short label for the owner, e.g. "Coober Pedy tours".
             purpose: One sentence a caller may hear, e.g. "a tour in Coober Pedy for a family in January". No names, dates, addresses or prices unless you'd tell a stranger.
             days: How long it stays open. Close it earlier with close_campaign.
-            questions: What to ask a caller who is returning a call, e.g. availability and price. Few, and answerable by any of the businesses rung.
+            questions: What to ask a caller who is returning a call, e.g. availability and price. Few, and answerable by any of the businesses rung. Give a question the same name as the matching question in the calls' briefs: an answer on a callback then closes that question on the call, and no return call is proposed for it.
             may_share: Facts the agent may tell callees on calls it places for this campaign; added to each call's own may_share.
             incoming_share: Facts it may tell someone who rings in. Keep this narrower than may_share: a caller isn't verified.
         """
@@ -731,14 +741,13 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             if belongs is not None:
                 related += f"<p>Campaign: <a href='/campaigns/{belongs.id}'>{esc(belongs.name)}</a></p>"
         if links.get("callback_of"):
-            how = ("the number they rang from" if links.get("match") == "number"
-                   else "the number our call to them was forwarded to" if links.get("match") == "forwarded"
-                   else f"the business they named (score {links.get('score')})")
-            related += f"<p>Returns the call to {call_link(links['callback_of'])}, matched by {how}.</p>"
+            related += (f"<p>Returns the call to {call_link(links['callback_of'])}, "
+                        f"matched by {esc(matched_by(links.get('match'), links.get('score')))}.</p>")
         for back in links.get("callbacks") or []:
             said = "".join(f"<tr><th>{esc(k.removeprefix(campaigns.CAMPAIGN_PREFIX).replace('_', ' '))}</th>"
                            f"<td>{esc(v)}</td></tr>" for k, v in (back.get("said") or {}).items())
-            related += (f"<p>They rang back {when(back.get('at'))}: {call_link(back['call'], 'the incoming call')}.</p>"
+            how = f", matched by {esc(matched_by(back['how'], back.get('score')))}" if back.get("how") else ""
+            related += (f"<p>They rang back {when(back.get('at'))}: {call_link(back['call'], 'the incoming call')}{how}.</p>"
                         + (f"<table class='answers'>{said}</table>" if said else ""))
         if links.get("return_of"):
             related += (f"<p>Proposed by the server after {call_link(links.get('return_for') or '', 'an incoming call')} "
@@ -888,7 +897,9 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                                  f"<td><a href='/calls/{c['id']}'>{esc(who_called(c))}</a>"
                                  f"<div class='muted'>{esc(c['phone'])}</div></td><td>{badge(c)}</td></tr>")
                 continue
-            backs = "".join(f"<div><a href='/calls/{esc(b['call'])}'>rang back {when(b.get('at'))}</a></div>"
+            backs = "".join(f"<div><a href='/calls/{esc(b['call'])}'>rang back {when(b.get('at'))}</a>"
+                            + (f"<div class='muted'>by {esc(matched_by(b['how'], b.get('score')))}</div>"
+                               if b.get("how") else "") + "</div>"
                             for b in links.get("callbacks") or [])
             still = ", ".join(sorted(campaigns.open_questions(c))) if c["status"] in FINAL_STATUSES else ""
             placed += (f"<tr><td class='nowrap'>{when(c['created'])}</td>"

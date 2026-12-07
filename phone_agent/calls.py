@@ -338,7 +338,8 @@ class CallManager:
         cfg = self.cfg
         return campaigns.Settings(
             threshold=cfg.callback_threshold, margin=cfg.callback_margin, aliases=cfg.callback_aliases or {},
-            never=cfg.callback_never or campaigns.NEVER_RING_BACK, never_types=tuple(cfg.callback_never_types or ()),
+            never=campaigns.NEVER_RING_BACK if cfg.callback_never is None else tuple(cfg.callback_never),
+            never_types=tuple(cfg.callback_never_types or ()),
             returns_per_call=cfg.callback_returns_per_call, returns_per_day=cfg.callback_returns_per_day,
             returns_per_caller=cfg.callback_returns_per_caller)
 
@@ -441,8 +442,9 @@ class CallManager:
             return {"matched": None, "why": "no such campaign"}
         answers = row.get("answers") or {}
         settings = self.callback_settings()
-        match = campaigns.match_callback(self.db.campaign_calls(campaign.id), row["phone"],
-                                         str(answers.get("organisation") or ""), self.cfg.dial_rules, settings)
+        placed = self.db.campaign_calls(campaign.id)
+        match = campaigns.match_callback(placed, row["phone"], str(answers.get("organisation") or ""),
+                                         self.cfg.dial_rules, settings, arrived=row.get("created"))
         if match is None:
             log.info("call %s: no call in campaign %s matches it", row["id"], campaign.id[:8])
             return {"matched": None, "why": "no match"}
@@ -450,10 +452,17 @@ class CallManager:
         said = campaigns.what_they_said(answers, campaign.questions)
         self._link(row["id"], lambda links: links.update(
             callback_of=original["id"], match=match.how, score=match.score))
-        self._link(original["id"], lambda links: links.setdefault("callbacks", []).append(
-            {"call": row["id"], "at": row.get("ended") or time.time(), "how": match.how, "said": said}))
+        entry = {"call": row["id"], "at": row.get("ended") or time.time(), "how": match.how, "score": match.score,
+                 "said": said}
+        # Handling the same incoming call twice leaves one entry, the later one.
+        self._link(original["id"], lambda links: links.update(
+            callbacks=[b for b in links.get("callbacks") or [] if b.get("call") != row["id"]] + [entry]))
         log.info("call %s: returns call %s (by %s)", row["id"], original["id"], match.how)
         result = {"matched": original["id"], "how": match.how, "score": match.score, "return_call": None}
+        for earlier in placed:
+            if (earlier.get("links") or {}).get("return_for") == row["id"]:
+                result.update(return_call=earlier["id"], why="this incoming call was handled before")
+                return result
 
         if not campaign.is_open():
             result["why"] = "the campaign has closed"
@@ -468,7 +477,7 @@ class CallManager:
             return result
         brief = campaigns.return_brief(original, said, self.cfg.owner_name)
         if brief is None:
-            result["why"] = "the original call left no question open"
+            result["why"] = "that call and the callbacks to it leave no question open"
             return result
         try:
             caller = number_identity(row["phone"], self.cfg.dial_rules)

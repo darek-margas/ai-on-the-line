@@ -33,7 +33,8 @@ from .dialog import Brief, is_real_answer
 
 # Organisations that don't return calls and rarely ring at all. A caller who
 # names one is unverified whatever else is true, their numbers never count for
-# a match, and no return call is proposed to them. CALLBACK_NEVER replaces it.
+# a match, and no return call is proposed to them. CALLBACK_NEVER replaces it;
+# CALLBACK_NEVER=none switches it off.
 NEVER_RING_BACK = (
     "bank", "credit union", "insurance", "insurer", "super", "medicare", "centrelink", "mygov", "services australia",
     "tax office", "taxation", "ato", "police", "court", "sheriff", "immigration", "home affairs", "customs", "nbn",
@@ -163,7 +164,9 @@ def name_score(heard: str, callee: str, aliases: dict[str, str] | None = None) -
     ("Nicholas Royal Motel reception, Hay"), so the heard name is also laid
     against each stretch of the callee of about its own length. Only when the
     caller gave two words or more: one word ("a motel") is a kind of place as
-    often as a name, and has to be the whole of the callee's name to count."""
+    often as a name, so it is compared with the callee's whole name and
+    nothing shorter. By likeness, not letter for letter: Whisper's spelling of
+    a one-word name still has to pass."""
     a, b = name_tokens(heard, aliases), name_tokens(callee, aliases)
     if not a or not b or len("".join(a)) < 4:
         return 0.0
@@ -211,11 +214,41 @@ def dialled_at(call: dict[str, Any]) -> float | None:
     return float(call["created"]) if call.get("status") in DIALLED_STATUSES else None
 
 
+def first_dialled_at(call: dict[str, Any]) -> float | None:
+    """When this call first went out: a call that was retried may have been
+    rung back after its first attempt."""
+    schedule = call.get("schedule") or {}
+    attempts = schedule.get("attempts") or []
+    first = attempts[0].get("at") if attempts else None
+    last = dialled_at(call)
+    return min(float(first), last) if first and last else last
+
+
+def _by_name(candidates: list[dict[str, Any]], organisation: str, rules: DialRules,
+             settings: Settings) -> tuple[float, dict[str, Any]] | None:
+    """The one place among these that the name given fits, with its score."""
+    # One score per place rung, however many times it was rung.
+    best: dict[str, tuple[float, dict[str, Any]]] = {}
+    for call in candidates:
+        score = name_score(organisation, call.get("callee") or "", settings.aliases)
+        key = _identity(call["phone"], rules) or call["phone"]
+        if key not in best or score > best[key][0]:
+            best[key] = (score, call)
+    ranked = sorted(best.values(), key=lambda item: item[0], reverse=True)
+    if not ranked or ranked[0][0] < settings.threshold:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < settings.margin:
+        return None  # two places it could be: none is better than a guess
+    return ranked[0]
+
+
 def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, rules: DialRules,
-                   settings: Settings) -> Match | None:
+                   settings: Settings, arrived: float | None = None) -> Match | None:
     """The outgoing call of this campaign that an incoming call belongs to, or
     None. calls: the campaign's calls, any order. Only calls that were dialled:
-    where a place was rung more than once, the one dialled last."""
+    where a place was rung more than once, the one dialled last. arrived: when
+    the incoming call came in. A call first dialled after that can't be what
+    it returns, though by the time this runs it may have gone out."""
     if never_rings_back(organisation, settings.never):
         return None
     candidates = []
@@ -224,7 +257,8 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
             continue
         if never_rings_back(call.get("callee") or "", settings.never):
             continue
-        if dialled_at(call) is None:
+        first = first_dialled_at(call)
+        if first is None or (arrived is not None and first > arrived):
             continue
         try:
             if number_is_type(call["phone"], rules, settings.never_types):
@@ -240,23 +274,20 @@ def match_callback(calls: list[dict[str, Any]], caller: str, organisation: str, 
             if _identity(call["phone"], rules) == rang_from:
                 return Match(call, "number")
         # A place that forwards its line rings back from where the call ended up.
-        for call in candidates:
-            if rang_from in (_identity(number, rules) for number in forwarded_numbers(call)):
-                return Match(call, "forwarded")
+        forwarded = [call for call in candidates
+                     if rang_from in (_identity(number, rules) for number in forwarded_numbers(call))]
+        places = {_identity(call["phone"], rules) or call["phone"] for call in forwarded}
+        if len(places) == 1:
+            return Match(forwarded[0], "forwarded")
+        if forwarded:
+            # Several places rung end up at this number (one answering service
+            # for three hire firms). The number can't say which: the name has
+            # to, among those places only, or there is no match.
+            named = _by_name(forwarded, organisation, rules, settings)
+            return Match(named[1], "forwarded", round(named[0], 2)) if named else None
 
-    # One score per place rung, however many times it was rung.
-    best: dict[str, tuple[float, dict[str, Any]]] = {}
-    for call in candidates:
-        score = name_score(organisation, call.get("callee") or "", settings.aliases)
-        key = _identity(call["phone"], rules) or call["phone"]
-        if key not in best or score > best[key][0]:
-            best[key] = (score, call)
-    ranked = sorted(best.values(), key=lambda item: item[0], reverse=True)
-    if not ranked or ranked[0][0] < settings.threshold:
-        return None
-    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < settings.margin:
-        return None  # two places it could be: none is better than a guess
-    return Match(ranked[0][1], "name", round(ranked[0][0], 2))
+    named = _by_name(candidates, organisation, rules, settings)
+    return Match(named[1], "name", round(named[0], 2)) if named else None
 
 
 # ---- the return call ----
@@ -274,10 +305,22 @@ def what_they_said(answers: dict[str, str], questions=()) -> dict[str, str]:
     return said
 
 
-def open_questions(call: dict[str, Any]) -> dict[str, str]:
+def answered_on_callbacks(call: dict[str, Any], said: dict[str, str] | None = None) -> set[str]:
+    """Names of the campaign's questions that someone ringing back about this
+    call answered. said: a callback not attached to the call yet."""
+    backs = [back.get("said") or {} for back in (call.get("links") or {}).get("callbacks") or []] + [said or {}]
+    return {name.removeprefix(CAMPAIGN_PREFIX) for back in backs for name in back if name.startswith(CAMPAIGN_PREFIX)}
+
+
+def open_questions(call: dict[str, Any], said: dict[str, str] | None = None) -> dict[str, str]:
+    """The call's questions nobody has answered: not on the call, and not on a
+    callback under the same name. Names are all there is to go by: no model
+    reads what a caller said to decide whether it answers something else, so a
+    campaign question closes a call's question only when both have one name."""
     answers = call.get("answers") or {}
+    later = answered_on_callbacks(call, said)
     return {name: text for name, text in ((call.get("brief") or {}).get("questions") or {}).items()
-            if not is_real_answer(str(answers.get(name) or ""))}
+            if not is_real_answer(str(answers.get(name) or "")) and name not in later}
 
 
 RETURNING = """
@@ -291,8 +334,8 @@ def return_brief(original: dict[str, Any], said: dict[str, str], owner: str) -> 
     brief with its still-open questions. The caller's words go in caller_said,
     a field of their own: the context stays what the owner's side wrote, and
     nothing a caller said is ever joined to it. None when the original call
-    left nothing open."""
-    remaining = open_questions(original)
+    and the callbacks to it leave nothing open."""
+    remaining = open_questions(original, said)
     if not remaining:
         return None
     brief = dict(original["brief"])
@@ -433,13 +476,17 @@ class OwnNumber:
 
 
 def until_spoken(closes: float, zone: str) -> str:
-    """The last day a callback is still taken, as said aloud: "Saturday 12
-    December". A campaign that closes early in the morning ends, for a caller,
-    the evening before."""
+    """Until when a callback is still taken, as said aloud: "1 pm on Saturday
+    12 December". The hour, rounded down: "until Saturday" for a campaign
+    that closes at ten that morning promises most of a day that isn't there.
+    A campaign that closes before nine ends, for a caller, the evening
+    before, and that whole day is theirs: "Friday 11 December"."""
     last = datetime.fromtimestamp(closes, ZoneInfo(zone))
     if last.hour < 9:
         last -= timedelta(days=1)
-    return f"{last.strftime('%A')} {last.day} {last.strftime('%B')}"
+        return f"{last.strftime('%A')} {last.day} {last.strftime('%B')}"
+    hour = f"{last.hour % 12 or 12} {'am' if last.hour < 12 else 'pm'}"
+    return f"{hour} on {last.strftime('%A')} {last.day} {last.strftime('%B')}"
 
 
 def with_ring_back(context: str, campaign: Campaign, owner: str, zone: str, number: str = "") -> str:
