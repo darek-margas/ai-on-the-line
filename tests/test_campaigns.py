@@ -232,6 +232,15 @@ def test_screener_additions_use_only_the_incoming_side():
     assert share == ["what the earlier calls were about: tours", "two adults"]
 
 
+def test_a_caller_who_wants_ringing_back_is_asked_when_by_the_assistant():
+    """The return call is placed by the agent, so it asks for itself and not
+    for the owner. In a test on 7 December the caller had to offer the time."""
+    campaign = new_campaign("n", "tours", 1, {"price": "how much"}, [], [], True)
+    paragraph, _, _ = screener_additions(campaign, "Alex")
+    assert "good time for me to ring you back" in paragraph
+    assert "not Alex's" in paragraph
+
+
 # ---- calls placed for a campaign ----
 
 @pytest.mark.asyncio

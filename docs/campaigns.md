@@ -63,6 +63,8 @@ With a campaign open and approved, the screener's brief gains:
 
 It gets no list of who was rung, no call's brief, answers or transcript, and no tool to fetch one. It is told to say it doesn't have other details in front of it, and never to confirm or deny that a particular business was rung.
 
+A caller who can't talk now is asked when and on which number the assistant should ring back. It asks for itself, because the return call is its own to place; in the second [test callback](stories/ringing-back.md) it asked on my behalf, and only after the caller had offered. It doesn't promise the time: the return call still waits for approval.
+
 The greeting is shortened to "Hi, {owner}'s assistant speaking. How can I help?" while a campaign is live.
 
 The same brief goes to every caller. There is no "share more once the caller is identified", because the model has nothing to identify a caller against. If a fact should only reach a business that was actually rung, put it in `may_share`, which is used on calls the agent places, and leave it out of `incoming_share`.

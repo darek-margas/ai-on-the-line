@@ -12,6 +12,10 @@ How campaigns work is in [Campaigns and callbacks](../campaigns.md). The short v
 
 ## First call: all five questions, and no match
 
+The whole call, levelled, with the spoken credit at the start. The firm's name and the phone number are beeped, on both sides: what I said on the phone was not the invented name you read below.
+
+https://github.com/user-attachments/assets/e1dce5b8-37ad-449f-9510-42197f93da60
+
 <p>
 <img src="../images/calls/ringing-back-first-1.png" width="720" alt="Staged callback, first call: transcript, part 1 of 3">
 <img src="../images/calls/ringing-back-first-2.png" width="720" alt="Staged callback, first call: transcript, part 2 of 3">
@@ -37,7 +41,7 @@ Caller: Well, that would be for four nights, and it does cover everything, but I
 Agent:  Fair enough, I only have the basics about the trip, not the family's details. Could you tell me the deposit or bond, and the cancellation terms?
 Caller: seven days cancellation and well that's like depending on what sort of insurance they prefer but in general we take 3,000 bond and that is the excess if anything happened to the car
 Agent:  Thanks, that's helpful. Where are the written terms published on your website, so Darek can check them?
-Caller: well just start trying to go all the tracks and then that will be everything we publish
+Caller: well just start trying to go to Sandy Point 4x4 Hire and then that will be everything we publish
 Agent:  Thanks, that's useful. Who's the best person for Darek to contact at Sandy Point 4x4 Hire, and what's the best number and time to reach them?
 Caller: Jonathan.
 Agent:  Thanks, Jonathan. What's the best number and time for Darek to reach him?
@@ -63,6 +67,10 @@ Then the part I hadn't planned. After the call the server looked for the outgoin
 ## Second call: "I'm with a customer"
 
 At 12:30 the scheduled call went out; it was answered and ended after fourteen seconds. At 13:13 I rang in again.
+
+The whole call, beeped the same way:
+
+https://github.com/user-attachments/assets/9b3a2cb2-753e-411c-ad42-9ae87cb7a661
 
 <p>
 <img src="../images/calls/ringing-back-second-1.png" width="720" alt="Staged callback, second call: transcript, part 1 of 2">
@@ -109,6 +117,8 @@ The decisions that need the call history were made in code after the caller hung
 "In one hour" was written down and nothing acted on it. A return call is placed when I approve it, inside calling hours. The client that reads the campaign can schedule a call for a set time; the server doesn't work that out from a caller's words.
 
 Since these tests, one rule has been tightened. A caller matched only by the name they gave, as Jonathan was, no longer closes any of the original call's questions. The price he quoted is kept and shown, the question stays open, and the return call asks it again.
+
+One line of hers has changed as well. In the second call I had to offer the callback myself, and she then asked for "a good time for Darek to ring you back". The return call is hers to place, so she is now told to ask when she may ring back, and on which number, as soon as a caller says they can't talk.
 
 No business has rung back through a campaign yet. These two calls are me, and they are a demonstration, not a record of what any business said.
 
