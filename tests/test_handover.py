@@ -352,6 +352,8 @@ def test_echo_mixing_and_the_relay():
     assert same_words("read me the policy number", "Jenny, read me the policy number please")
     assert not same_words("give them the claim number", "read me the policy number")
     assert not same_words("yes", "yes")  # too short to call
+    assert same_words("Jenny, quiet.", "jenny quiet") and same_words("Jenny, stop", "Jenny, stop that please")
+    assert not same_words("Jenny, stop", "please stop")  # two words: both, or it isn't the same line
     loud = np.full(320, 30000, dtype=np.int16).tobytes()
     assert np.frombuffer(mix(loud, loud), dtype=np.int16).max() == 32767  # clipped, not wrapped
     assert mix(loud, None) == loud
@@ -490,3 +492,160 @@ async def test_briefing_that_stalls_is_cut_off_and_the_callee_gets_the_agent_bac
     saved = manager.db.get_call(call.id)
     assert any("took too long" in n for n in saved["notes"]) and saved["outcome"] == "completed"
     assert len(pbx.hung_up) >= 1  # the owner's channel was hung up
+
+
+# ---- findings from the 7 December review ----
+
+def test_a_stock_phrase_inside_a_longer_sentence_decides_nothing():
+    for text in ("Before you put me through, tell me who is calling.", "Wait before you connect me.",
+                 "When I say put me through, you can connect me.", "Put me through if it's about the claim",
+                 "Who is it? I'll take it if it's the insurer", "Should you carry on or not?",
+                 "Keep trying for a minute and then put me through"):
+        assert quick_decision(text, NAMES) is None, text
+    for text in ("Put me through.", "Yes, put me through please", "Okay Jenny, connect me", "Go ahead and put me on",
+                 "You can put me through now", "I'll take the call", "Sure, I'll talk to them, thanks",
+                 "Patch me in, Jenny"):
+        assert quick_decision(text, NAMES) == "join", text
+    for text in ("You carry on yourself", "No, keep trying", "Just handle it, please", "Sorry, I can't talk right now"):
+        assert quick_decision(text, NAMES) == "try_harder", text
+
+
+def test_segmenter_reset_drops_a_half_heard_utterance(loud_is_speech):
+    from phone_agent.vad import Segmenter
+
+    seg = Segmenter(rate=16000)
+    loud = np.full(320, 9000, dtype=np.int16).tobytes()
+    assert ("start", None) in seg.push(loud * 20)
+    assert seg.in_speech
+    seg.reset()
+    assert not seg.in_speech
+    assert seg.push(bytes(640) * 60) == []  # the silence that would have ended it ends nothing
+
+
+class QuietWriter:
+    def __init__(self):
+        self.closed = False
+
+    def write(self, data):
+        pass
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class LoneSession:
+    """Just enough of a call's session to run a handover against."""
+    rate = 16000
+
+    def __init__(self, line):
+        import types
+
+        self.line, self.hung_up, self.mode = line, False, "call"
+        self.agent_names = NAMES
+        self.side: asyncio.Queue = asyncio.Queue()
+        self.hung_up_legs: list[str] = []
+        self.handover_seconds = 0.0
+        self.owner_leg = None
+        self.outcomes: list[str] = []
+        self.call = types.SimpleNamespace(id="c", owner="Alex", notes=[], transcript=[],
+                                          add_transcript=lambda who, text, at=None: None,
+                                          set_outcome=self.outcomes.append)
+
+    async def _wait_drained(self, timeout=None):
+        pass
+
+    async def bring_owner(self):
+        self.hung_up = True  # the callee hangs up in the moment the owner answers
+        return self.line
+
+    async def hang_up_leg(self, channel_id):
+        self.hung_up_legs.append(channel_id)
+
+    def _hangup_outcome(self):
+        return "hung_up"
+
+
+@pytest.mark.asyncio
+async def test_owner_answering_as_the_callee_hangs_up_is_not_left_on_the_line():
+    writer = QuietWriter()
+    session = LoneSession((asyncio.StreamReader(), writer, "owner-chan"))
+    assert await handover.Handover(session).run() is None
+    assert session.hung_up_legs == ["owner-chan"] and writer.closed
+    assert session.owner_leg is None and session.mode == "call" and session.outcomes == ["hung_up"]
+
+
+@pytest.mark.asyncio
+async def test_a_callee_hang_up_is_taken_before_anything_said():
+    session = LoneSession(None)
+    h = handover.Handover(session)
+    line = bytes(640)
+    session.side.put_nowait(("callee", line, 1.0))
+    session.side.put_nowait(("owner", line, 2.0))
+    session.side.put_nowait(("owner", handover.HANGUP, 3.0))
+    session.side.put_nowait(("callee", handover.HANGUP, 4.0))
+    first = await h._next(1)
+    assert first[0] == "callee" and first[1] is handover.HANGUP
+    second = await h._next(1)
+    assert second[0] == "owner" and second[1] is line  # then the owner's line, before the owner's own hang-up
+    third = await h._next(1)
+    assert third[0] == "owner" and third[1] is handover.HANGUP
+
+
+@pytest.mark.asyncio
+async def test_callee_lines_are_not_transcribed_once_someone_hung_up_and_only_a_few_at_a_time():
+    import types
+
+    session = LoneSession(None)
+    session.segmenter = types.SimpleNamespace(in_speech=False)
+    session._speech_began = 10.0
+    session._speaking_line = ""
+    heard: list[bytes] = []
+
+    async def stt(pcm):
+        heard.append(pcm)
+        return "something they said"
+
+    session._stt = stt
+    h = handover.Handover(session)
+    lines = [bytes([n]) * 640 for n in range(1, 6)]
+    for pcm in lines:
+        session.side.put_nowait(("callee", pcm, 10.0))
+    await h._callee_lines_first(10.0)
+    assert heard == lines[:handover.CALLEE_LINES_AT_ONCE]  # the rest wait their turn
+    assert [item[1] for item in h._take_waiting()] == lines[handover.CALLEE_LINES_AT_ONCE:]
+
+    heard.clear()
+    session.side.put_nowait(("callee", lines[0], 10.0))
+    session.side.put_nowait(("callee", handover.HANGUP, 10.5))
+    await h._callee_lines_first(10.0)
+    assert heard == [] and session.side.qsize() == 2
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_comes_after_the_owner_hung_up_is_not_spoken(tmp_path, loud_is_speech):
+    speech = Speech(callee=["Can I speak to the account holder?"],
+                    owner=["Put me through.", "Jenny, what was the claim number?"])
+    dialog = Dialog()
+    manager, server, pbx, call = await joined(tmp_path, speech, dialog)
+    asked = asyncio.Event()
+    answer = dialog.conference_turn
+
+    async def slow(*args, **kwargs):
+        asked.set()
+        await asyncio.sleep(1.5)  # the model thinks; the owner hangs up meanwhile
+        return await answer(*args, **kwargs)
+
+    dialog.conference_turn = slow
+    try:
+        pbx.owner.speak()
+        await asyncio.wait_for(asked.wait(), 15)
+        pbx.owner.hang_up()
+        await asyncio.wait_for(call.done.wait(), 30)
+    finally:
+        server.close()
+    assert dialog.requests == ["Jenny, what was the claim number?"]
+    assert not said(call, "agent", "The claim number is four four two.")
+    assert any("left the call" in n for n in call.notes)

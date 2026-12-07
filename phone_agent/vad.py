@@ -55,6 +55,15 @@ class Segmenter:
     def in_speech(self) -> bool:
         return self._in_speech
 
+    def reset(self) -> None:
+        """Drop what is half heard: audio short of a frame, the run-up, an
+        utterance in progress. The noise floor stays; the line is the same."""
+        self._buf.clear()
+        self._preroll.clear()
+        self._speech = bytearray()
+        self._in_speech = False
+        self._voiced_run = self._silent_run = 0
+
     def push(self, pcm: bytes) -> list[tuple[str, bytes | None]]:
         events: list[tuple[str, bytes | None]] = []
         self._buf += pcm

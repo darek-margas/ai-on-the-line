@@ -48,6 +48,7 @@ OWNER_END_OF_SPEECH_MS = 700
 ADDRESSED_END_OF_SPEECH_MS = 450  # not used by the segmenter yet; see docs/handover.md
 ECHO_SECONDS = 2.5  # a line on the owner's side this close to the same words on the callee's is their speaker
 ECHO_SETTLE_SECONDS = 1.0  # wait this long at most for the callee's side of an overlap to finish, before acting
+CALLEE_LINES_AT_ONCE = 3  # of the callee's waiting lines, written down before one of the owner's is acted on
 STALE_SECONDS = 15  # a request that waited this long behind slow speech or model calls is written down, not acted on
 NAME_WORDS = 3  # the name counts within this many words of the start or end of what was said
 
@@ -137,25 +138,51 @@ def command(text: str, names: tuple[str, ...]) -> str | None:
     return None
 
 
-JOIN = re.compile(r"\bput me (through|on)\b|\bconnect me\b|\bi'?ll (take|join|talk|speak)\b|\bpatch me\b|\bbring me in\b", re.I)
-HARDER = re.compile(r"\btry harder\b|\b(you )?(carry|keep) on( yourself)?\b|\bkeep trying\b|\bhandle it\b|\bi can'?t (talk|join)\b", re.I)
+# The whole of what was said, once the words in LEAD and TAIL are taken off its
+# ends. Not a search: "before you put me through, tell me who is calling" has
+# the phrase in it and is no yes.
+JOIN = re.compile(r"((you can|go ahead and|go ahead|just|please) )*"
+                  r"(put me (through|on)|connect me|patch me( in| through)?|bring me in"
+                  r"|i'?ll (take|join|talk|speak)( (it|in|the call|to them|with them|to him|to her))?)"
+                  r"( right now| now)?")
+HARDER = re.compile(r"((you|just|please) )*"
+                    r"(try harder|(carry|keep) on( yourself)?|keep trying|handle it( yourself)?|i can'?t (talk|join))"
+                    r"( right now| now)?")
+LEAD = {"yes", "yeah", "yep", "ok", "okay", "sure", "right", "alright", "fine", "no", "nah", "well", "so", "and",
+        "then", "please", "sorry"}
+TAIL = {"please", "thanks", "thank", "you", "then", "ok", "okay", "sorry"}
 
 
-def quick_decision(text: str) -> str | None:
-    """The owner's answer when it is one of the stock phrases and nothing else:
-    not negated, and not both at once. Anything else goes to the model. Joining
-    puts the owner's voice in front of the callee, so a doubt is not a yes."""
-    text = plain(text)
-    join, harder = stock_phrase(JOIN, text), stock_phrase(HARDER, text)
-    if join == harder or NEGATION.search(JOIN.sub("", HARDER.sub("", text))):
-        return None
-    return "join" if join else "try_harder"
+def quick_decision(text: str, names: tuple[str, ...] = ()) -> str | None:
+    """The owner's answer when it is one of the stock phrases and nothing else.
+    Anything else goes to the model: a condition, a question, a negation, two
+    phrases at once. Joining puts the owner's voice in front of the callee, so
+    a doubt is not a yes. names: the agent's, which may open or close the line."""
+    words = spoken_words(plain(text))
+    called = {w for name in names for w in spoken_words(name)}
+    while words and (words[0] in LEAD or words[0] in called):
+        words.pop(0)
+    while words and (words[-1] in TAIL or words[-1] in called):
+        words.pop()
+    said = " ".join(words)
+    if JOIN.fullmatch(said):
+        return "join"
+    return "try_harder" if HARDER.fullmatch(said) else None
 
 
 def same_words(a: str, b: str, share: float = 0.7) -> bool:
-    """Most of a's words are in b: the owner's phone picking up the other line from its speaker."""
+    """Most of a's words are in b: the owner's phone picking up the other line
+    from its speaker. Two words ("Jenny, quiet") have to be there both. One
+    word is never called an echo: "yes" is on every line.
+
+    This keeps the callee's words from being acted on when they come back on
+    the owner's line. It lowers the odds; it proves nothing about who spoke.
+    What says who spoke is the connection the audio came in on."""
     words, other = spoken_words(a), set(spoken_words(b))
-    return len(words) >= 3 and sum(w in other for w in words) / len(words) >= share
+    if len(words) < 2:
+        return False
+    found = sum(w in other for w in words)
+    return found == len(words) if len(words) == 2 else found / len(words) >= share
 
 
 def stale(began: float, pcm: bytes, rate: int, now: float | None = None) -> bool:
@@ -372,14 +399,18 @@ class Handover:
         call.add_transcript("agent", f"[put the callee on hold and rang {self.owner}]")
         try:
             line = await s.bring_owner()
+            if line is not None:
+                # Before anything can return: the owner may answer in the same
+                # moment the callee hangs up, and that line has to be closed and
+                # its channel hung up by the finally below like any other.
+                reader, writer, channel_id = line
+                self.leg = s.owner_leg = OwnerLeg(reader, writer, s.rate, channel_id, s.side, self._speech_started)
             if s.hung_up:
                 return self._callee_gone()
             if line is None:
                 log.info("call %s: the owner didn't answer", call.id)
                 call.notes.append(f"Rang {self.owner} to bring them in; no answer.")
                 return self._event(NO_ANSWER)
-            reader, writer, channel_id = line
-            self.leg = s.owner_leg = OwnerLeg(reader, writer, s.rate, channel_id, s.side, self._speech_started)
             log.info("call %s: the owner answered; briefing", call.id)
             try:
                 # A hard limit: the loop's own deadline is only looked at between
@@ -395,6 +426,8 @@ class Handover:
                 await self.leg.close()
                 await s.hang_up_leg(self.leg.channel_id)
             s.owner_leg = None
+            if self.left:
+                s.segmenter.reset()  # nothing was fed to it meanwhile; start clean
             s.mode = "call"
             s.handover_seconds += time.monotonic() - started
             while not s.side.empty():
@@ -412,7 +445,10 @@ class Handover:
                 self.leg.stop_speaking()
 
     async def _next(self, timeout: float | None):
-        """The next thing said on either line, the owner's first. (who, pcm | HANGUP, began) or None."""
+        """The next thing on either line: the callee hanging up before anything
+        said, since the call is over and nothing should be transcribed first to
+        find that out; then the owner's lines, in their order, the owner's own
+        hang-up after what they said. (who, pcm | HANGUP, began) or None."""
         s = self.s
         waiting = []
         try:
@@ -421,7 +457,8 @@ class Handover:
             return None
         while not s.side.empty():
             waiting.append(s.side.get_nowait())
-        waiting.sort(key=lambda item: item[0] != "owner")  # stable: the owner's lines first
+        waiting.sort(key=lambda item: 0 if item[0] == "callee" and item[1] is HANGUP  # stable
+                     else 1 if item[0] == "owner" else 2)
         for item in waiting[1:]:
             s.side.put_nowait(item)
         return waiting[0]
@@ -443,22 +480,41 @@ class Handover:
         the same time, have their side written down first. The owner's phone on
         speaker sends the callee's words back on the owner's line, and that copy
         can arrive first. Without the original to compare with it would count
-        as the owner's own request."""
+        as the owner's own request.
+
+        Bounded: what is waiting now, a few lines of it, and none at all once
+        either side has hung up. Each line is a request to Whisper, and a
+        hang-up must not sit behind a row of them."""
         s = self.s
         if not (s.segmenter.in_speech or abs(s._speech_began - began) < ECHO_SECONDS):
             return
         until = time.monotonic() + ECHO_SETTLE_SECONDS
         while s.segmenter.in_speech and not s.hung_up and time.monotonic() < until:
             await asyncio.sleep(0.02)
-        kept = []
-        while not s.side.empty():
-            item = s.side.get_nowait()
-            if item[0] == "callee" and item[1] is not HANGUP:
+        waiting = self._take_waiting()
+        hung_up = any(item[1] is HANGUP for item in waiting)
+        kept, written = [], 0
+        for item in waiting:
+            if item[0] == "callee" and not hung_up and not s.hung_up and written < CALLEE_LINES_AT_ONCE:
+                written += 1
                 await self._callee_line(item[1], item[2])
             else:
                 kept.append(item)
-        for item in kept:
+        for item in kept + self._take_waiting():  # what came in meanwhile stays behind what was there
             s.side.put_nowait(item)
+
+    def _take_waiting(self) -> list:
+        waiting = []
+        while not self.s.side.empty():
+            waiting.append(self.s.side.get_nowait())
+        return waiting
+
+    def _owner_spoke_again(self) -> bool:
+        """Is a newer line of the owner's waiting? Looked at, and left where it was."""
+        waiting = self._take_waiting()
+        for item in waiting:
+            self.s.side.put_nowait(item)
+        return any(who == "owner" and pcm is not HANGUP for who, pcm, _ in waiting)
 
     def _is_echo(self, text: str, began: float) -> bool:
         return any(at - ECHO_SECONDS < began < done + ECHO_SECONDS and same_words(text, said)
@@ -493,11 +549,16 @@ class Handover:
                 continue
             quiet = 0
             call.add_transcript("owner", PRIVATE + text, at=began)
-            decision, message = quick_decision(text), ""
+            decision, message = quick_decision(text, self.names), ""
             if decision is None:
                 reply = await s.dialog.briefing_turn(call.brief, list(call.transcript), dict(call.answers),
                                                      list(call.notes), heard=text)
                 decision, message = reply["decision"], reply["message"].strip()
+                # The model took its time. Whoever hung up meanwhile decides it.
+                if s.hung_up:
+                    return self._callee_gone()
+                if leg.gone:
+                    break
             if decision == "join":
                 return JOINING
             if decision == "try_harder":
@@ -545,6 +606,8 @@ class Handover:
                 await self._callee_line(pcm, began)
                 continue
             await self._callee_lines_first(began)
+            if s.hung_up:
+                continue  # the callee has gone: their hang-up is next in line
             text = (await s._stt(pcm)).strip()
             if not text:
                 continue
@@ -562,14 +625,26 @@ class Handover:
                 call.add_transcript("agent", self._event(LEFT_MARK))
                 self.left = True
                 leg.listening = False  # from here both lines are only carried across
+                # Half a sentence caught before this point would otherwise be
+                # finished and handed on when the agent listens again.
+                leg.segmenter.reset()
+                s.segmenter.reset()
                 continue
             if order == "quiet":
                 self._speech_started()
                 continue
-            if not addressed(text, self.names):
-                continue
+            if not addressed(text, self.names) or s.hung_up or leg.gone:
+                continue  # whoever hung up: that is next in line, and no model is asked first
             reply = await s.dialog.conference_turn(call.brief, list(call.transcript), dict(call.answers),
                                                    list(call.notes), request=text)
+            # The answer took a model call. Look again before acting on it: a
+            # line that has gone, a request grown old, or the owner having said
+            # something newer, which is what gets answered next.
+            if s.hung_up or leg.gone:
+                continue
+            if stale(began, pcm, s.rate) or self._owner_spoke_again():
+                log.info("call %s: the answer to an owner's request came too late to use; dropped", call.id)
+                continue
             if reply["say"]:
                 await self._say_to_both(reply["say"])
             if reply["owner_leaves"]:

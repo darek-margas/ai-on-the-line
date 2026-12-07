@@ -18,7 +18,9 @@ With `transfer_to` on a call, it can say "I'll bring Darek in, one moment" and d
    - "Tell them …": the agent goes back with that.
 4. No answer within `HANDOVER_ANSWER_SECONDS`, or an answer with no decision: the agent goes back with "not available right now, may I continue?".
 
-The stock phrases in step 3 are recognised in code only when nothing negates them. "Don't put me through" and "put me through, no wait, keep trying" are not a yes: they go to the model, which asks again if it is still unclear. Joining puts the owner's voice in front of the callee, so a doubtful answer never joins.
+The stock phrases in step 3 are recognised in code only when they are all the owner said, give or take a "yes", a "please" or the agent's name at either end. "Don't put me through", "before you put me through, tell me who is calling" and "put me through, no wait, keep trying" are not a yes: they go to the model, which asks again if it is still unclear. Joining puts the owner's voice in front of the callee, so a doubtful answer never joins.
+
+The model's answer is checked again before it is used. If either line hung up while it was thinking, that decides. In the three-way call an answer is dropped when the request has grown older than 15 seconds or the owner has said something newer in the meantime.
 
 The private part ends after two minutes whatever is still running, a slow model call included, and the callee gets the agent back.
 
@@ -111,7 +113,7 @@ Then `place_call(..., transfer_to="desk")`. `get_status` lists the names. The ap
 
 ## Not done
 
-- Echo from the owner's speaker is caught by comparing words, not audio.
+- Echo from the owner's speaker is caught by comparing words, not audio. It lowers the odds that the callee's words are taken for the owner's; it doesn't establish who spoke. A one-word line is never treated as an echo, and a two-word one only when both words match.
 - No call has gone through a real PBX. Mobile to mobile with family comes before any agency.
 - Whether the Internode trunk carries two channels at once for a mobile target is untested.
 - Hold audio is two notes, not music.
