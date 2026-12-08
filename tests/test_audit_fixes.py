@@ -294,6 +294,22 @@ def test_inbound_takes_its_token_in_the_form_body(tmp_path):
     assert client.post("/inbound", content=b"token=\xff\xfe").status_code == 401
 
 
+def test_the_dialplan_asks_whether_a_caller_was_rung(tmp_path):
+    from test_campaigns import MOTEL, open_one, placed
+
+    manager, client = web_client(tmp_path)
+    placed(manager, open_one(manager))
+    ask = lambda caller, token="api": client.post("/expected", data={"caller": caller, "token": token})
+    assert ask(MOTEL).text == "yes" and ask("+61255500101").text == "yes"
+    assert ask("0491570156").text == "no" and ask("").text == "no"
+    # The dialplan compares letters only, and only "yes" skips the usual rules.
+    refused = ask(MOTEL, token="nope")
+    assert refused.status_code == 401 and refused.text == "wrong token"
+    assert client.post("/expected", data={"caller": MOTEL}).status_code == 401
+    assert client.post("/expected", content=b"x=" + b"a" * 100_000).status_code == 413
+    assert client.get("/expected", headers={"Authorization": "Bearer api"}).status_code == 405
+
+
 def test_yes_no_settings_take_the_usual_words_and_refuse_the_rest(monkeypatch):
     from phone_agent.config import _bool
 

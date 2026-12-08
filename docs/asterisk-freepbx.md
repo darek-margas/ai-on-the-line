@@ -258,11 +258,19 @@ exten => s,1,Set(AGENT_DIVERTED_BY=${PJSIP_HEADER(read,Diversion)})
  same => n,Set(AGENT_CONTACT=${IF($[${LEN(${CMCID})} > 0 & ${REGEX("^Unknown$" ${CMCID})} = 0]?1:0)})
  same => n,ExecIf(${AGENT_CONTACT}?Set(CALLERID(name)=${CMCID}))
  same => n,GotoIf($["${PHONE_AGENT_MOBILE}" != "" & ${REGEX("${PHONE_AGENT_MOBILE}" ${AGENT_DIVERTED_BY})}]?forwarded)
+ same => n,Gosub(phone-agent-expected,s,1)
+ same => n,GotoIf($["${AGENT_EXPECTED}" = "yes"]?phone-agent-screen,s,1)
  same => n,Goto(timeconditions,1,1)
  same => n(forwarded),GotoIf(${AGENT_CONTACT}?contact)
  same => n,Goto(phone-agent-screen,s,1)
  same => n(contact),GotoIf($["${PHONE_AGENT_CONTACTS_TOGGLE}" != ""]?app-daynight,${PHONE_AGENT_CONTACTS_TOGGLE},1)
  same => n,Goto(timeconditions,1,1)
+
+[phone-agent-expected]
+exten => s,1,Set(CURLOPT(conntimeout)=2)
+ same => n,Set(CURLOPT(httptimeout)=3)
+ same => n,Set(__AGENT_EXPECTED=${FILTER(a-z,${CURL(${PHONE_AGENT_URL}/expected,token=${URIENCODE(${PHONE_AGENT_TOKEN})}&caller=${URIENCODE(${CALLERID(num)})})})})
+ same => n,Return()
 ```
 
 with, in `globals_custom.conf`:
@@ -273,7 +281,9 @@ PHONE_AGENT_CONTACT_GROUPS=3_2
 PHONE_AGENT_CONTACTS_TOGGLE=1
 ```
 
-`timeconditions,1,1` stands for whatever the route did before; change it to your own destination. Calls that weren't forwarded from the mobile go there untouched.
+`timeconditions,1,1` stands for whatever the route did before; change it to your own destination. Calls that weren't forwarded from the mobile go there untouched, with one exception.
+
+`[phone-agent-expected]` asks the agent whether the caller's number was rung by the [campaign](campaigns.md) that is live. A "yes" sends the call straight to the agent, past the desk phone and the night voicemail, because that caller was told the assistant would pick up. The agent answers "no" for every other number and when no campaign is live. If it is down the question times out after three seconds and the usual rules apply. Leave the two lines and the context out if you don't use campaigns.
 
 ## 9. Contacts
 

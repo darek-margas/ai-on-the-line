@@ -239,6 +239,21 @@ def dialled_before(call: dict[str, Any], arrived: float | None) -> float | None:
     return max(earlier) if earlier else first_dialled_at(call)
 
 
+def was_rung(calls: list[dict[str, Any]], caller: str, rules: DialRules) -> bool:
+    """Whether one of these calls went out to the number now ringing in, or
+    was passed on to it. The PBX asks before it decides where an incoming call
+    goes, so nothing the caller says counts yet: only the number."""
+    rang_from = _identity(caller, rules)
+    if not rang_from:
+        return False
+    for call in calls:
+        if (call.get("brief") or {}).get("direction") == "inbound" or first_dialled_at(call) is None:
+            continue
+        if rang_from in (_identity(number, rules) for number in [call["phone"], *forwarded_numbers(call)]):
+            return True
+    return False
+
+
 def _by_name(candidates: list[dict[str, Any]], organisation: str, rules: DialRules,
              settings: Settings) -> tuple[float, dict[str, Any]] | None:
     """The one place among these that the name given fits, with its score."""

@@ -594,29 +594,54 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
 
     # Status page
 
-    @mcp.custom_route("/inbound", methods=["POST"])
-    async def inbound(request: Request) -> Response:
-        """Called by the dialplan (CURL) before it hands us an incoming call.
-        Replies "ok", or an error so the dialplan can send the call elsewhere."""
-        # Read before the token is known, so no more than the form can be.
+    async def dialplan_form(request: Request):
+        """The form a dialplan CURL posted, as a getter, or the refusal to send
+        back. The token may be a form field, so the body is read before the
+        token is known: no more than a form's worth."""
+        path = request.url.path
         body = b""
         async for chunk in request.stream():
             body += chunk
             if len(body) > INBOUND_BODY_MAX:
-                log.warning("Refused POST /inbound: body over %d bytes", INBOUND_BODY_MAX)
+                log.warning("Refused POST %s: body over %d bytes", path, INBOUND_BODY_MAX)
                 return Response("too much sent", status_code=413, media_type="text/plain",
                                 headers={"connection": "close"})
         form = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
         get = lambda key: form.get(key, [""])[0].strip()
         token_check = request.scope.get("state", {}).get("token_check")
         if token_check and not token_check(get("token")):
-            log.warning("Refused POST /inbound: %s", "wrong token" if get("token") else "no token sent")
+            log.warning("Refused POST %s: %s", path, "wrong token" if get("token") else "no token sent")
             # Plain words: the dialplan compares this reply as a quoted string.
             return Response("wrong token", status_code=401, media_type="text/plain")
+        return get
+
+    # The caller chooses their caller ID, and it ends up in the screener's prompt.
+    def caller_id(text: str) -> str:
+        return re.sub(r"[^0-9A-Za-z+ ]", "", text)[:32]
+
+    @mcp.custom_route("/expected", methods=["POST"])
+    async def expected(request: Request) -> Response:
+        """Asked by the dialplan (CURL) before it routes an incoming call: was
+        this number rung by the campaign that is live? "yes" or "no". The
+        dialplan can then skip the desk phone and hand the call to us at once."""
+        get = await dialplan_form(request)
+        if isinstance(get, Response):
+            return get
+        caller = caller_id(get("caller"))
+        answer = manager.expects_caller(caller)
+        if answer:
+            log.info("incoming call from ...%s was rung by the live campaign", caller[-3:])
+        return Response("yes" if answer else "no", media_type="text/plain")
+
+    @mcp.custom_route("/inbound", methods=["POST"])
+    async def inbound(request: Request) -> Response:
+        """Called by the dialplan (CURL) before it hands us an incoming call.
+        Replies "ok", or an error so the dialplan can send the call elsewhere."""
+        get = await dialplan_form(request)
+        if isinstance(get, Response):
+            return get
         try:
-            # The caller chooses their caller ID, and it ends up in the screener's prompt.
-            number = lambda key: re.sub(r"[^0-9A-Za-z+ ]", "", get(key))[:32]
-            call = await manager.register_inbound(get("uuid"), number("caller"), number("diverted"),
+            call = await manager.register_inbound(get("uuid"), caller_id(get("caller")), caller_id(get("diverted")),
                                                   get("profile") or "screener")
         except (ValueError, RuntimeError) as exc:
             log.warning("inbound call refused: %s", exc)
@@ -1152,7 +1177,7 @@ FAVICON = (
 )
 SIGN_OUT = False  # set by main() when the pages need a sign-in
 APPROVALS = False  # set by main() when CALL_APPROVAL isn't off
-INBOUND_BODY_MAX = 4096  # /inbound's form: an id, two numbers, a profile and a token
+INBOUND_BODY_MAX = 4096  # a dialplan form; /inbound's is the largest: an id, two numbers, a profile and a token
 LIVE = {"queued", "dialing", "ringing", "connected"}
 WAITING = {"awaiting_approval", "scheduled"}
 

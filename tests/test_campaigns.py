@@ -171,6 +171,29 @@ def test_a_call_that_was_never_dialled_is_not_what_a_callback_returns(tmp_path):
     assert match(manager, campaign, VISITOR_CENTRE, "").call["id"] == gone["id"]
 
 
+def test_the_pbx_is_told_which_callers_the_live_campaign_rang(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager, approved=False)
+    motel, _ = placed(manager, campaign)
+    now = time.time()
+    waiting(manager, "02 5550 0303", "Hay Caravan Park", campaign, now, run_at=now + 86400)
+    row(manager, MOBILE, "Incoming call", campaign.id, inbound=True)
+    # Not approved yet: callers aren't told about it, and the PBX isn't either.
+    assert not manager.expects_caller(MOTEL)
+    manager.approve_campaign(campaign.id)
+    # The number dialled, however the trunk writes it.
+    assert manager.expects_caller(MOTEL) and manager.expects_caller("+61255500101")
+    # Never rung, rung by nobody, only scheduled, or a number that rang in: the usual rules.
+    for caller in ("02 5550 0999", "", "anonymous", "02 5550 0303", MOBILE):
+        assert not manager.expects_caller(caller)
+    # A line that was passed on rings back from where it ended up.
+    motel["schedule"] = {"forwarded": {"answered_as": MOBILE}}
+    manager.db.save_call(motel)
+    assert manager.expects_caller(MOBILE)
+    manager.close_campaign(campaign.id)
+    assert not manager.expects_caller(MOTEL)
+
+
 def test_incoming_calls_and_return_calls_are_not_candidates(tmp_path):
     manager = manager_for(tmp_path)
     campaign = open_one(manager)

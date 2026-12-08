@@ -141,6 +141,16 @@ The agent can't find out its own number. What a callee's phone shows is decided 
 
 The agent tells callees the national form. Whatever form ends up in a sentence, national, international with or without the `+`, run together, in brackets, or without its area code when `DIAL_LOCAL_AREA_CODE` is set, it is recognised as that number and read out in the groups the country's numbering plan gives it: "zero two, five five five zero, zero one nine nine", or "plus six one, two, …" when it was written internationally. The grouping comes from the `phonenumbers` library and `DIAL_COUNTRY`, not from where you put the spaces. Other numbers in a sentence are left as they are.
 
+### Where the ring-back lands
+
+The offer says "ring this number and I'll pick up". Whether that is true depends on the PBX, not on the agent.
+
+My inbound route rang the desk phone for 25 seconds before it passed an unknown caller to the assistant. On 7 December 2026 a hire firm returned a voicemail from the number that had been dialled. The desk phone rang for four seconds, they hung up, and later wrote that they had taken the calls for a scam.
+
+The dialplan now asks the agent first: `POST /expected` with the caller's number returns "yes" when the live campaign has dialled that number, or a call of it was forwarded to it, and "no" otherwise. On "yes" the call goes to the assistant at once, at night too. The steps are in [the Asterisk guide](asterisk-freepbx.md#8-calls-forwarded-from-a-mobile).
+
+Only the number counts, because nobody has spoken yet. Someone ringing back from another phone still waits behind the desk phone, and is matched by name afterwards as before. The question needs the same token as `/inbound`, and the answer tells the PBX nothing about the call that was placed.
+
 ### Writing the three public fields
 
 `purpose`, `questions` and `incoming_share` are what a stranger can get out of the screener. Write them that way.

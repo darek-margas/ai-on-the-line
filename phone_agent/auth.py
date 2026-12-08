@@ -76,7 +76,7 @@ class TokenAuth:
         if self._valid(presented):
             scope.setdefault("state", {})["approver"] = self._approver(presented)
             return await self.app(scope, receive, send)
-        if path == "/inbound" and scope["method"] == "POST":
+        if path in ("/inbound", "/expected") and scope["method"] == "POST":
             # The dialplan may send the token as a form field instead of a header
             # (a header set in the dialplan ends up in Asterisk's log). The route
             # reads the body and checks it with this.

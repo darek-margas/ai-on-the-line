@@ -351,6 +351,12 @@ class CallManager:
         campaign = self.open_campaign_now()
         return campaign if campaign and campaign.is_live() else None
 
+    def expects_caller(self, caller: str) -> bool:
+        """Whether this number was rung by the campaign that is live now: its
+        owner may be ringing back, and was told the assistant would pick up."""
+        campaign = self.live_campaign()
+        return bool(campaign) and campaigns.was_rung(self.campaign_calls(campaign.id), caller, self.cfg.dial_rules)
+
     def open_campaign(self, name: str, purpose: str, days: float, questions: dict[str, str], may_share: list[str],
                       incoming_share: list[str], approved_by: str | None = None) -> Campaign:
         """ValueError if one is already open or the window is out of range.
