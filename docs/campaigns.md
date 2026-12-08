@@ -107,6 +107,16 @@ From the MCP client:
 
 One campaign can be open at a time. Two would put two purposes in front of every caller.
 
+### Moving the end
+
+`set_campaign_end(campaign_id, days)` sets the end to `days` from now. That can be later than it was, when a supplier says they'll ring on Friday and the campaign ends on Thursday, or earlier. A campaign that ran out by itself opens again the same way, as long as no other campaign has been opened since. Its approval stays: what a caller may hear hasn't changed.
+
+The client can move the end to at most `CAMPAIGN_MAX_DAYS` after the day the campaign was opened. That is the longest window the owner could have approved, so a client can't keep a campaign alive by extending it every week. The owner, on the campaign's page, can go `CAMPAIGN_MAX_DAYS` from today.
+
+`close_campaign` ends it at once and for good. A closed campaign can't be opened again; open a new one, which the owner approves like the first.
+
+Calls of the campaign that haven't been dialled follow both changes. After a new end they tell the callee the new date. After a close they still go out, without the offer to ring back, because nobody answering would know what the call was about.
+
 ### "Call me back on this number"
 
 A person doing this research by phone says it all the time: "That's fine. Could you check with your fleet manager and call me back on this number when you know?" Outside a campaign the agent can't say it, because whoever answered the return call would know nothing about the first one.
@@ -153,7 +163,7 @@ The campaign tools appear when the server is upgraded. A client that stored the 
 
 ## What the owner sees
 
-`/campaigns` lists campaigns; `/campaigns/<id>` shows one. Opened with the approval token, the page has the Approve and Close buttons. Opened with the ordinary token it shows the same content with "Waiting for your approval".
+`/campaigns` lists campaigns; `/campaigns/<id>` shows one. Opened with the approval token, the page has the Approve and Close buttons and a date field, "Open until", that moves the end. The time is in the server's timezone, like every time on these pages. Opened with the ordinary token it shows the same content with "Waiting for your approval" and none of the controls.
 
 The page shows the purpose, questions and both share lists as they will be used, then each call with its open questions and any callbacks attached to it, then incoming calls that matched nothing.
 

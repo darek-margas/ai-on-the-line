@@ -122,7 +122,7 @@ The tools are `place_call`, `get_call`, `list_calls`, `cancel_call`, `hang_up`, 
 | `hang_up` | Ends a call that is ringing or on the line |
 | `get_status` | Calling hours, approval mode, which numbers may be dialled, limits, what is waiting. Tests nothing |
 | `check_setup` | Tests Piper, Whisper, the PBX and the model |
-| `open_campaign`, `get_campaign`, `list_campaigns`, `add_to_campaign`, `close_campaign` | Several calls for one purpose, with callbacks matched to them. See [Campaigns and callbacks](campaigns.md) |
+| `open_campaign`, `get_campaign`, `list_campaigns`, `add_to_campaign`, `set_campaign_end`, `close_campaign` | Several calls for one purpose, with callbacks matched to them. See [Campaigns and callbacks](campaigns.md) |
 
 A call placed with retries stays one call with one ID. Each attempt that didn't connect is listed under `attempts` with the reason the PBX gave, and on the call's page. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service (hang-up causes 1, 22, 28), when the network refuses twice running with the same cause, or when the next try would fall outside `CALL_HOURS`. A phone that is switched off (cause 20) is tried again.
 

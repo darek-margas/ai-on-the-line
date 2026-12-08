@@ -80,8 +80,9 @@ the questions and the incoming_share you give it: write all three so that anyone
 the answers from a caller who is returning a call, and the server works out afterwards which call it belongs to. \
 get_campaign shows each call with the callbacks attached to it. When a callback belongs to a call that left \
 questions open, the server proposes a return call to the number dialled before; it waits for the owner's \
-approval like any other. One campaign at a time; close_campaign when the work is done. The owner approves a \
-campaign on its page before incoming callers are told about it.
+approval like any other. One campaign at a time; close_campaign when the work is done, set_campaign_end when \
+people need longer to ring back or less time is enough. The owner approves a campaign on its page before \
+incoming callers are told about it.
 """
 
 UNTRUSTED = (
@@ -441,7 +442,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         Args:
             name: Short label for the owner, e.g. "Coober Pedy tours".
             purpose: One sentence a caller may hear, e.g. "a tour in Coober Pedy for a family in January". No names, dates, addresses or prices unless you'd tell a stranger.
-            days: How long it stays open. Close it earlier with close_campaign.
+            days: How long it stays open. Change that later with set_campaign_end, or end it at once with close_campaign.
             questions: What to ask a caller who is returning a call, e.g. availability and price. Few, and answerable by any of the businesses rung. Give a question the same name as the matching question in the calls' briefs: an answer on a callback then closes that question on the call, and no return call is proposed for it.
             may_share: Facts the agent may tell callees on calls it places for this campaign; added to each call's own may_share.
             incoming_share: Facts it may tell someone who rings in. Keep this narrower than may_share: a caller isn't verified.
@@ -490,9 +491,26 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         return {"added": added, "refused": refused}
 
     @mcp.tool(annotations=changes)
+    async def set_campaign_end(campaign_id: str, days: float) -> dict:
+        """Change when a campaign ends: `days` from now, fractions allowed (0.5 is twelve hours). Later than the
+        current end extends it, earlier shortens it, and a campaign that ran out by itself opens again. Its approval
+        stays as it was. Calls of the campaign that haven't been dialled tell their callee the new date.
+
+        The new end can be at most CAMPAIGN_MAX_DAYS after the day the campaign was opened; beyond that the owner
+        changes it on the campaign's page. To end it now use close_campaign. A campaign that was closed can't be
+        reopened: open a new one."""
+        try:
+            campaign = manager.set_campaign_end(campaign_id, time.time() + float(days) * 86400)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        log.info("campaign %s now ends %s", campaign.id[:8], iso(campaign.closes))
+        return campaign_report(campaign, calls=False)
+
+    @mcp.tool(annotations=changes)
     async def close_campaign(campaign_id: str) -> dict:
-        """Close a campaign. Incoming callers are no longer told about it and no more return calls are proposed.
-        Its calls and what was matched to them stay."""
+        """Close a campaign now, before its end. Incoming callers are no longer told about it and no more return
+        calls are proposed. Calls of it that haven't been dialled still go out, without the offer to ring back.
+        Its calls and what was matched to them stay. It can't be opened again."""
         closed = manager.close_campaign(campaign_id)
         if closed:
             log.info("campaign %s closed", campaign_id[:8])
@@ -866,7 +884,17 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             f"<p><b>Asks a caller who is returning a call</b></p><ul>{questions or listed([])}</ul>"
             f"<p><b>May tell someone who rings in</b></p><ul>{listed(campaign.incoming_share)}</ul>"
         )
-        action = ""
+        action = until_form = ""
+        if state != "closed" and approver(request):
+            # The end, in the server's timezone like every time on these pages.
+            stamp = lambda ts: datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%dT%H:%M")
+            now = time.time()
+            until_form = (
+                f"<form class='until' method='post' action='/campaigns/{campaign.id}/until'>"
+                f"<label>{'It ran out. Open it again until' if state == 'ended' else 'Open until'}"
+                f"<input type='datetime-local' name='until' required value='{stamp(max(campaign.closes, now + 3600))}' "
+                f"min='{stamp(now)}' max='{stamp(now + cfg.campaign_max_days * 86400)}'></label>"
+                f"<button>{'Open again' if state == 'ended' else 'Change the end'}</button></form>")
         if state == "awaiting_approval":
             action = (
                 "<div class='approve'><h2>Waiting for your approval</h2>"
@@ -881,7 +909,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             )
         elif state == "open" and approver(request):
             action = (f"<form method='post' action='/campaigns/{campaign.id}/close'>"
-                      "<button class='secondary'>Close the campaign</button></form>")
+                      "<button class='secondary'>Close it now</button></form>")
+        action += until_form
         placed = incoming = ""
         for c in manager.campaign_calls(campaign.id):
             links = c.get("links") or {}
@@ -932,6 +961,26 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         campaign_id = request.path_params["campaign_id"]
         if manager.close_campaign(campaign_id):
             log.info("campaign %s closed by the owner", campaign_id[:8])
+        return RedirectResponse(f"/campaigns/{campaign_id}", status_code=303)
+
+    @mcp.custom_route("/campaigns/{campaign_id}/until", methods=["POST"])
+    async def campaign_until(request: Request) -> Response:
+        if not approver(request):
+            return HTMLResponse(page("Not allowed", "<p>Changing the end needs the approval token.</p>"),
+                                status_code=403)
+        campaign_id = request.path_params["campaign_id"]
+        entered = parse_qs((await request.body()).decode(errors="replace")).get("until", [""])[0].strip()
+        try:
+            try:
+                closes = datetime.fromisoformat(entered).replace(tzinfo=tz).timestamp()
+            except ValueError:
+                raise ValueError("that isn't a date and time") from None
+            campaign = manager.set_campaign_end(campaign_id, closes, by_owner=True)
+        except ValueError as exc:
+            return HTMLResponse(page("Not changed", f"<p class='error'>The end wasn't changed: {html.escape(str(exc))}."
+                                     f"</p><p><a href='/campaigns/{html.escape(campaign_id)}'>Back</a></p>"),
+                                status_code=400)
+        log.info("campaign %s now ends %s, set by the owner", campaign_id[:8], when(campaign.closes))
         return RedirectResponse(f"/campaigns/{campaign_id}", status_code=303)
 
     @mcp.custom_route("/approved", methods=["GET", "POST"])
@@ -1213,6 +1262,7 @@ label.check {{ font-weight: normal; display: flex; gap: 8px; align-items: center
 label.check input {{ width: auto; margin: 0; }}
 form.inline {{ margin: 0; }}
 form.delete {{ margin-top: 32px; }}
+form.until input {{ width: auto; }}
 button.secondary {{ background: transparent; color: var(--bad); border: 1px solid var(--bad); }}
 .badge.live {{ color: var(--live); animation: pulse 1.5s infinite; }}
 @keyframes pulse {{ 50% {{ opacity: .45; }} }}
