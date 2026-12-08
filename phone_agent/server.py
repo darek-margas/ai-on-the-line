@@ -718,6 +718,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             for who, text in call["transcript"] or []
         )
         cid = call["id"]
+        owner = can_delete(request, cfg)  # stopping a call, like deleting one, is the owner's
         if cfg.recordings_dir and call["recording"]:
             # Every download sits next to the player. The recording download carries
             # the credit; the line after it is for pasting under a post.
@@ -804,7 +805,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                    if brief.get("recording_notice") else "")
             )
             if call["status"] == "scheduled":
-                approval = f"<div class='approve'><h2>Scheduled</h2>{details}</div>"
+                approval = f"<div class='approve'><h2>Scheduled</h2>{details}{stop_form(cid, False) if owner else ''}</div>"
             elif approver(request):
                 remember = (
                     "<label class='check'><input type='checkbox' name='remember' value='1' checked> "
@@ -841,7 +842,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             f"<h1>{direction_icon(call)} {esc(call['callee'] or '')}</h1>"
             f"<p class='meta'>{badge(call)} <span>{esc(call['phone'])}</span> <span>{started}</span>"
             f"{f'<span>{duration(call)}</span>' if duration(call) else ''}</p>"
-            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}{approval}{audio}{related}{tries}"
+            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}"
+            f"{stop_form(cid, True) if owner and call['status'] in LIVE else ''}{approval}{audio}{related}{tries}"
             f"<h2>Goal</h2><p>{esc(brief['goal'])}</p>"
             f"<h2>{'What they said' if inbound else 'Answers'}</h2>"
             f"<table class='answers'>{answers or '<tr><td class=muted>none yet</td></tr>'}</table>"
@@ -1060,6 +1062,21 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             log.info("call %s rejected by the owner", call_id)
         return RedirectResponse(f"/calls/{call_id}", status_code=303)
 
+    @mcp.custom_route("/calls/{call_id}/cancel", methods=["POST"])
+    async def cancel_call_page(request: Request) -> Response:
+        """Stop a call wherever it is: one that hasn't been dialled is cancelled,
+        one that is dialling or on the line is hung up. A call that has ended
+        meanwhile is left as it is; the page it goes back to says what happened."""
+        if not can_delete(request, cfg):
+            return HTMLResponse(page("Not allowed", "<p>Stopping a call needs the approval token.</p>"),
+                                status_code=403)
+        call_id = request.path_params["call_id"]
+        if await manager.cancel(call_id) is None:
+            log.info("call %s cancelled by the owner", call_id)
+        elif await manager.hang_up(call_id):
+            log.info("call %s hung up by the owner", call_id)
+        return RedirectResponse(f"/calls/{call_id}", status_code=303)
+
     @mcp.custom_route("/calls/{call_id}/delete", methods=["POST"])
     async def delete_call(request: Request) -> Response:
         if not can_delete(request, cfg):
@@ -1149,6 +1166,14 @@ def can_delete(request: Request, cfg) -> bool:
     """With APPROVAL_TOKEN set, only the owner deletes calls: API_TOKEN is
     Claude's, and callers' words reach Claude."""
     return approver(request) or not cfg.approval_token
+
+
+def stop_form(cid: str, live: bool) -> str:
+    """Cancel a call that hasn't gone out, or hang up one that has."""
+    ask, label = (("Hang up this call now?", "Hang up") if live else
+                  ("Cancel this call? It will not be dialled.", "Cancel the call"))
+    return (f"<form method='post' action='/calls/{cid}/cancel' onsubmit=\"return confirm('{ask}')\">"
+            f"<button class='secondary'>{label}</button></form>")
 
 
 def delete_form(cid: str) -> str:

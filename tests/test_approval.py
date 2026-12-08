@@ -248,6 +248,59 @@ def test_deleting_an_ended_call(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_scheduled_call_is_cancelled_on_its_page(tmp_path):
+    import httpx
+
+    from phone_agent.server import build_app
+
+    manager, ari = manager_for(tmp_path, call_approval="new_numbers", approval_token="approve-me", api_token="api")
+    call = manager.start_call("0255500000", BRIEF, run_at=time.time() + 3600, approved_by="owner")
+    mcp = build_app(manager.cfg, manager, manager.db, None, None, None)
+    app = TokenAuth(mcp.streamable_http_app(), "api", "approve-me")
+    as_claude, as_owner = {"Authorization": "Bearer api"}, {"Authorization": "Bearer approve-me"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as client:
+        # Only the owner: the client's token sees no button and can't post.
+        assert "/cancel" not in (await client.get(f"/calls/{call.id}", headers=as_claude)).text
+        assert (await client.post(f"/calls/{call.id}/cancel", headers=as_claude)).status_code == 403
+        assert manager.get(call.id)["status"] == "scheduled"
+        page = (await client.get(f"/calls/{call.id}", headers=as_owner)).text
+        assert "Scheduled" in page and "Cancel the call" in page and "confirm(" in page
+        assert (await client.post(f"/calls/{call.id}/cancel", headers=as_owner)).status_code == 303
+        await asyncio.wait_for(call.done.wait(), 2)
+        assert manager.get(call.id)["status"] == "cancelled" and ari.dialled == []
+        assert "/cancel" not in (await client.get(f"/calls/{call.id}", headers=as_owner)).text
+        # An old tab: nothing to stop, and it just goes back to the call.
+        assert (await client.post(f"/calls/{call.id}/cancel", headers=as_owner)).status_code == 303
+        assert manager.get(call.id)["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_a_call_on_the_line_is_hung_up_on_its_page(tmp_path):
+    import httpx
+
+    from phone_agent.server import build_app
+
+    manager, _ = manager_for(tmp_path, call_approval="new_numbers", approval_token="approve-me", api_token="api")
+    call = manager.start_call("0255500000", BRIEF, run_at=time.time() + 3600, approved_by="owner")
+    hung_up = []
+
+    async def hangup(channel_id):
+        hung_up.append(channel_id)
+
+    manager.ari.hangup = hangup
+    call.status, call.channel_id = "connected", "chan-9"  # as it is while someone is on the line
+    mcp = build_app(manager.cfg, manager, manager.db, None, None, None)
+    app = TokenAuth(mcp.streamable_http_app(), "api", "approve-me")
+    as_claude, as_owner = {"Authorization": "Bearer api"}, {"Authorization": "Bearer approve-me"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as client:
+        assert "Hang up" not in (await client.get(f"/calls/{call.id}", headers=as_claude)).text
+        assert "Hang up" in (await client.get(f"/calls/{call.id}", headers=as_owner)).text
+        assert (await client.post(f"/calls/{call.id}/cancel", headers=as_owner)).status_code == 303
+    assert hung_up == ["chan-9"] and call.cancel_requested
+    await asyncio.wait_for(call.done.wait(), 2)  # the waiting task sees the request and ends
+
+
+@pytest.mark.asyncio
 async def test_a_call_waiting_for_a_line_and_its_notes_survive_a_restart(tmp_path):
     manager, _ = manager_for(tmp_path)
     call = manager.start_call("0255500000", BRIEF, run_at=time.time() + 3600)
