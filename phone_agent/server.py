@@ -116,7 +116,8 @@ def question_names(lines: list[str]) -> dict[str, str]:
     """'What is your favourite colour?' -> {'favourite_colour': '...'}; names stay unique."""
     questions: dict[str, str] = {}
     for line in lines:
-        words = [w for w in re.findall(r"[a-z0-9]+", line.lower()) if w not in QUESTION_FILLER]
+        # [^\W_] is any letter or digit, so Polish "śniadanie" stays whole (not "niadanie").
+        words = [w for w in re.findall(r"[^\W_]+", line.lower()) if w not in QUESTION_FILLER]
         base = "_".join(words[:3]) or "question"
         name, n = base, 2
         while name in questions:

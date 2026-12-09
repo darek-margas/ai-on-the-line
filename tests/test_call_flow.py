@@ -208,6 +208,13 @@ def test_question_names_from_form_lines():
     assert list(names) == ["favourite_colour", "favourite_animal", "question"]
 
 
+def test_question_names_keep_non_english_letters():
+    from phone_agent.server import question_names
+
+    names = question_names(["Czy śniadanie jest wliczone?", "Ile kosztuje noc?"])
+    assert list(names) == ["czy_śniadanie_jest", "ile_kosztuje_noc"]
+
+
 def test_echo_of_our_own_line_is_recognised():
     from phone_agent.session import is_echo
 
