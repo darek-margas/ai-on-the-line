@@ -105,6 +105,9 @@ assistant, and whose business fits that, is probably one of them. For such a cal
   answers there. If they answer them, the call has done its job.
 - Answer their questions only from "You may share". If they ask for anything else (other dates, names, an
   address, how long, how many, what was said before), say you don't have that in front of you.
+- If they can't talk now, or would rather be rung back, the return call is yours to make, not {owner}'s. Ask
+  it that way, before they have to offer: "When would be a good time for me to ring you back, and on which
+  number?" Record both under "callback". Don't promise the time: say you'll try for it.
 - You don't know which businesses were rung or what was said to them, and you have no list. Never say that a
   call was or wasn't made to them. Before you finish, say that you'll look for the call and ring them back if
   there is something to follow up. That is all you can promise.
@@ -234,6 +237,21 @@ def dialled_before(call: dict[str, Any], arrived: float | None) -> float | None:
     times = [float(a["at"]) for a in schedule.get("attempts") or [] if a.get("at")]
     earlier = [at for at in times if at <= arrived]
     return max(earlier) if earlier else first_dialled_at(call)
+
+
+def was_rung(calls: list[dict[str, Any]], caller: str, rules: DialRules) -> bool:
+    """Whether one of these calls went out to the number now ringing in, or
+    was passed on to it. The PBX asks before it decides where an incoming call
+    goes, so nothing the caller says counts yet: only the number."""
+    rang_from = _identity(caller, rules)
+    if not rang_from:
+        return False
+    for call in calls:
+        if (call.get("brief") or {}).get("direction") == "inbound" or first_dialled_at(call) is None:
+            continue
+        if rang_from in (_identity(number, rules) for number in [call["phone"], *forwarded_numbers(call)]):
+            return True
+    return False
 
 
 def _by_name(candidates: list[dict[str, Any]], organisation: str, rules: DialRules,

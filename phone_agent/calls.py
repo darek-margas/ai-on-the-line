@@ -357,6 +357,12 @@ class CallManager:
         campaign = self.open_campaign_now()
         return campaign if campaign and campaign.is_live() else None
 
+    def expects_caller(self, caller: str) -> bool:
+        """Whether this number was rung by the campaign that is live now: its
+        owner may be ringing back, and was told the assistant would pick up."""
+        campaign = self.live_campaign()
+        return bool(campaign) and campaigns.was_rung(self.campaign_calls(campaign.id), caller, self.cfg.dial_rules)
+
     def open_campaign(self, name: str, purpose: str, days: float, questions: dict[str, str], may_share: list[str],
                       incoming_share: list[str], approved_by: str | None = None) -> Campaign:
         """ValueError if one is already open or the window is out of range.
@@ -389,7 +395,51 @@ class CallManager:
             return False
         campaign.closed = time.time()
         self.db.save_campaign(campaign.to_row())
+        self._ring_back_changed(campaign)
         return True
+
+    def set_campaign_end(self, campaign_id: str, closes: float, by_owner: bool = False) -> Campaign:
+        """Move a campaign's end: later, earlier, or open again after it ran out.
+        ValueError says why not. A client stays within CAMPAIGN_MAX_DAYS of the
+        day the campaign was opened, the longest window the owner could have
+        approved; the owner may go that far from now. To end it at once there
+        is close_campaign, and a campaign closed by hand stays closed."""
+        campaign = self.get_campaign(campaign_id)
+        if campaign is None:
+            raise ValueError(f"no campaign {campaign_id}")
+        if campaign.closed is not None:
+            raise ValueError("it was closed, and a closed campaign stays closed: open a new one")
+        now = time.time()
+        if closes <= now:
+            raise ValueError("the new end has to be in the future; to end it now, close it")
+        days = self.cfg.campaign_max_days
+        if closes > (now if by_owner else campaign.created) + days * 86400:
+            raise ValueError(f"that is more than {days} days (CAMPAIGN_MAX_DAYS) from "
+                             + ("now" if by_owner else "when it was opened; the owner can go further on its page"))
+        current = self.open_campaign_now()
+        if current is not None and current.id != campaign.id:
+            raise ValueError(f"campaign {current.name!r} is open; one campaign at a time")
+        campaign.closes = closes
+        self.db.save_campaign(campaign.to_row())
+        self._ring_back_changed(campaign)
+        return campaign
+
+    def _ring_back_changed(self, campaign: Campaign) -> None:
+        """Calls of the campaign that haven't been dialled tell the callee until
+        when they can ring back. Give them the new date, or take the offer out
+        once nobody answering would know what the call was about."""
+        for call in self.calls.values():
+            context = call.brief.context or ""
+            if (call.campaign != campaign.id or call.status not in PENDING_STATUSES or call.channel_id
+                    or campaigns.RING_BACK_MARK not in context):
+                continue
+            if campaign.is_open():
+                call.brief.context = campaigns.with_ring_back(
+                    context, campaign, self.cfg.owner_name, call.schedule.get("zone") or self.cfg.timezone,
+                    self.own_number.written())
+            else:
+                call.brief.context = context[:context.index(campaigns.RING_BACK_MARK)]
+            call.changed()
 
     def add_to_campaign(self, campaign_id: str, call_id: str) -> str | None:
         """Put a call that hasn't been dialled into a campaign, as if it had been

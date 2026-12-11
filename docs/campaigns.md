@@ -63,6 +63,8 @@ With a campaign open and approved, the screener's brief gains:
 
 It gets no list of who was rung, no call's brief, answers or transcript, and no tool to fetch one. It is told to say it doesn't have other details in front of it, and never to confirm or deny that a particular business was rung.
 
+A caller who can't talk now is asked when and on which number the assistant should ring back. It asks for itself, because the return call is its own to place; in the second [test callback](stories/ringing-back.md) it asked on my behalf, and only after the caller had offered. It doesn't promise the time: the return call still waits for approval.
+
 The greeting is shortened to "Hi, {owner}'s assistant speaking. How can I help?" while a campaign is live.
 
 The same brief goes to every caller. There is no "share more once the caller is identified", because the model has nothing to identify a caller against. If a fact should only reach a business that was actually rung, put it in `may_share`, which is used on calls the agent places, and leave it out of `incoming_share`.
@@ -105,6 +107,16 @@ From the MCP client:
 
 One campaign can be open at a time. Two would put two purposes in front of every caller.
 
+### Moving the end
+
+`set_campaign_end(campaign_id, days)` sets the end to `days` from now. That can be later than it was, when a supplier says they'll ring on Friday and the campaign ends on Thursday, or earlier. A campaign that ran out by itself opens again the same way, as long as no other campaign has been opened since. Its approval stays: what a caller may hear hasn't changed.
+
+The client can move the end to at most `CAMPAIGN_MAX_DAYS` after the day the campaign was opened. That is the longest window the owner could have approved, so a client can't keep a campaign alive by extending it every week. The owner, on the campaign's page, can go `CAMPAIGN_MAX_DAYS` from today.
+
+`close_campaign` ends it at once and for good. A closed campaign can't be opened again; open a new one, which the owner approves like the first.
+
+Calls of the campaign that haven't been dialled follow both changes. After a new end they tell the callee the new date. After a close they still go out, without the offer to ring back, because nobody answering would know what the call was about.
+
 ### "Call me back on this number"
 
 A person doing this research by phone says it all the time: "That's fine. Could you check with your fleet manager and call me back on this number when you know?" Outside a campaign the agent can't say it, because whoever answered the return call would know nothing about the first one.
@@ -129,6 +141,16 @@ The agent can't find out its own number. What a callee's phone shows is decided 
 
 The agent tells callees the national form. Whatever form ends up in a sentence, national, international with or without the `+`, run together, in brackets, or without its area code when `DIAL_LOCAL_AREA_CODE` is set, it is recognised as that number and read out in the groups the country's numbering plan gives it: "zero two, five five five zero, zero one nine nine", or "plus six one, two, …" when it was written internationally. The grouping comes from the `phonenumbers` library and `DIAL_COUNTRY`, not from where you put the spaces. Other numbers in a sentence are left as they are.
 
+### Where the ring-back lands
+
+The offer says "ring this number and I'll pick up". Whether that is true depends on the PBX, not on the agent.
+
+My inbound route rang the desk phone for 25 seconds before it passed an unknown caller to the assistant. On 7 December 2026 a hire firm returned a voicemail from the number that had been dialled. The desk phone rang for four seconds, they hung up, and later wrote that they had taken the calls for a scam.
+
+The dialplan now asks the agent first: `POST /expected` with the caller's number returns "yes" when the live campaign has dialled that number, or a call of it was forwarded to it, and "no" otherwise. On "yes" the call goes to the assistant at once, at night too. The steps are in [the Asterisk guide](asterisk-freepbx.md#8-calls-forwarded-from-a-mobile).
+
+Only the number counts, because nobody has spoken yet. Someone ringing back from another phone still waits behind the desk phone, and is matched by name afterwards as before. The question needs the same token as `/inbound`, and the answer tells the PBX nothing about the call that was placed.
+
 ### Writing the three public fields
 
 `purpose`, `questions` and `incoming_share` are what a stranger can get out of the screener. Write them that way.
@@ -151,7 +173,7 @@ The campaign tools appear when the server is upgraded. A client that stored the 
 
 ## What the owner sees
 
-`/campaigns` lists campaigns; `/campaigns/<id>` shows one. Opened with the approval token, the page has the Approve and Close buttons. Opened with the ordinary token it shows the same content with "Waiting for your approval".
+`/campaigns` lists campaigns; `/campaigns/<id>` shows one. Opened with the approval token, the page has the Approve and Close buttons and a date field, "Open until", that moves the end. The time is in the server's timezone, like every time on these pages. Opened with the ordinary token it shows the same content with "Waiting for your approval" and none of the controls.
 
 The page shows the purpose, questions and both share lists as they will be used, then each call with its open questions and any callbacks attached to it, then incoming calls that matched nothing.
 
@@ -185,7 +207,7 @@ Problems that are known and not fixed are in [known problems](known-problems.md#
 
 ## Not done yet
 
-- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. On 7 December I rang in from an internal extension as one of the businesses, after its call had gone out: the call was matched by name ("Aussie Trucks", as Whisper heard it, against "Aussie Trax", score 0.75), the answers were attached and a return call waited for approval. No callback from a business has gone through it yet.
+- Tested on replays of the 30 November calls and on made-up cases. The first real campaign was opened on 5 December 2026 with five scheduled calls added to it. On 7 December I rang in from an internal extension as one of the businesses, after its call had gone out: the call was matched by name (Whisper heard the last word of the name as a different word that sounds the same; score 0.75), the answers were attached and a return call waited for approval. Both test calls are written up in [Ringing back](stories/ringing-back.md), with the firm's name replaced by an invented one: they were staged, and no business said any of it. No callback from a business has gone through it yet.
 - The name match is plain string similarity. A business that answers with a different trading name than the one written in `callee` won't match by name.
 - A single-word name ("Umoona" for "Umoona Opal Mine & Museum") matches by number only.
 - Return calls are placed as soon as approved, inside calling hours. There is no "ring them tomorrow".

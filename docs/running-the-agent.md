@@ -122,7 +122,7 @@ The tools are `place_call`, `get_call`, `list_calls`, `cancel_call`, `hang_up`, 
 | `hang_up` | Ends a call that is ringing or on the line |
 | `get_status` | Calling hours, approval mode, which numbers may be dialled, limits, what is waiting. Tests nothing |
 | `check_setup` | Tests Piper, Whisper, the PBX and the model |
-| `open_campaign`, `get_campaign`, `list_campaigns`, `add_to_campaign`, `close_campaign` | Several calls for one purpose, with callbacks matched to them. See [Campaigns and callbacks](campaigns.md) |
+| `open_campaign`, `get_campaign`, `list_campaigns`, `add_to_campaign`, `set_campaign_end`, `close_campaign` | Several calls for one purpose, with callbacks matched to them. See [Campaigns and callbacks](campaigns.md) |
 
 `place_call` also takes `transfer_to`, which lets the agent put the callee on hold and ring you when they ask for the account holder or won't talk to an AI. See [Bringing the owner into a call](handover.md).
 
@@ -159,7 +159,7 @@ Port 8090 also serves a few pages for people. The first visit asks for the API t
 The buttons on these pages (approve, reject, delete, the approved-numbers list) only work from the page itself. A form sent with the cookie from any other address is refused, including another service on the same machine. Behind a reverse proxy over plain HTTP, the proxy has to pass the `Host` header through or set `X-Forwarded-Host`, or the agent can't tell its own pages from someone else's and refuses the buttons. Over HTTPS the browser says where a form came from and no proxy setting is needed.
 
 - **`/`**, the call list: every call, newest first, with direction, who, length and result. It refreshes itself.
-- **`/calls/<id>`**, one call: the goal, the answers or message, notes and the full transcript. While a call is live, the page refreshes and the transcript grows. A call waiting for approval shows its brief and, when you're signed in with the approval token, Approve and Reject. A call that has ended has a Delete call button at the bottom, which asks first and removes the call from the list for good: transcript, answers and notes. The PBX's own recording isn't touched. With `APPROVAL_TOKEN` set, only that token sees the button.
+- **`/calls/<id>`**, one call: the goal, the answers or message, notes and the full transcript. While a call is live, the page refreshes and the transcript grows. A call waiting for approval shows its brief and, when you're signed in with the approval token, Approve and Reject. A scheduled call, one waiting for its time or for its next retry, shows its brief and a Cancel the call button. A call that is dialling or on the line has Hang up instead. Both ask first, and with `APPROVAL_TOKEN` set only that token sees them. A call that has ended has a Delete call button at the bottom, which asks first and removes the call from the list for good: transcript, answers and notes. The PBX's own recording isn't touched. With `APPROVAL_TOKEN` set, only that token sees the button.
 - **`/test`**, a form for trying the agent without Claude: a number or extension, an opening line and one question per line. Extensions can be called any time; outside numbers only within calling hours. Signed in with the approval token, calls from the form count as approved.
 
 With the PBX recordings mounted (`RECORDINGS_DIR`), the agent levels each call's two sides when it ends and mixes them again, so neither voice is much louder than the other. [Recordings and levelling](recordings.md) says how, where the result is kept, and the settings (`LEVELLER`, `LEVELLED_KEEP_DAYS`).

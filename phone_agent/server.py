@@ -80,8 +80,9 @@ the questions and the incoming_share you give it: write all three so that anyone
 the answers from a caller who is returning a call, and the server works out afterwards which call it belongs to. \
 get_campaign shows each call with the callbacks attached to it. When a callback belongs to a call that left \
 questions open, the server proposes a return call to the number dialled before; it waits for the owner's \
-approval like any other. One campaign at a time; close_campaign when the work is done. The owner approves a \
-campaign on its page before incoming callers are told about it.
+approval like any other. One campaign at a time; close_campaign when the work is done, set_campaign_end when \
+people need longer to ring back or less time is enough. The owner approves a campaign on its page before \
+incoming callers are told about it.
 """
 
 UNTRUSTED = (
@@ -464,7 +465,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         Args:
             name: Short label for the owner, e.g. "Coober Pedy tours".
             purpose: One sentence a caller may hear, e.g. "a tour in Coober Pedy for a family in January". No names, dates, addresses or prices unless you'd tell a stranger.
-            days: How long it stays open. Close it earlier with close_campaign.
+            days: How long it stays open. Change that later with set_campaign_end, or end it at once with close_campaign.
             questions: What to ask a caller who is returning a call, e.g. availability and price. Few, and answerable by any of the businesses rung. Give a question the same name as the matching question in the calls' briefs: an answer on a callback then closes that question on the call, and no return call is proposed for it.
             may_share: Facts the agent may tell callees on calls it places for this campaign; added to each call's own may_share.
             incoming_share: Facts it may tell someone who rings in. Keep this narrower than may_share: a caller isn't verified.
@@ -513,9 +514,26 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         return {"added": added, "refused": refused}
 
     @mcp.tool(annotations=changes)
+    async def set_campaign_end(campaign_id: str, days: float) -> dict:
+        """Change when a campaign ends: `days` from now, fractions allowed (0.5 is twelve hours). Later than the
+        current end extends it, earlier shortens it, and a campaign that ran out by itself opens again. Its approval
+        stays as it was. Calls of the campaign that haven't been dialled tell their callee the new date.
+
+        The new end can be at most CAMPAIGN_MAX_DAYS after the day the campaign was opened; beyond that the owner
+        changes it on the campaign's page. To end it now use close_campaign. A campaign that was closed can't be
+        reopened: open a new one."""
+        try:
+            campaign = manager.set_campaign_end(campaign_id, time.time() + float(days) * 86400)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        log.info("campaign %s now ends %s", campaign.id[:8], iso(campaign.closes))
+        return campaign_report(campaign, calls=False)
+
+    @mcp.tool(annotations=changes)
     async def close_campaign(campaign_id: str) -> dict:
-        """Close a campaign. Incoming callers are no longer told about it and no more return calls are proposed.
-        Its calls and what was matched to them stay."""
+        """Close a campaign now, before its end. Incoming callers are no longer told about it and no more return
+        calls are proposed. Calls of it that haven't been dialled still go out, without the offer to ring back.
+        Its calls and what was matched to them stay. It can't be opened again."""
         closed = manager.close_campaign(campaign_id)
         if closed:
             log.info("campaign %s closed", campaign_id[:8])
@@ -601,29 +619,54 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
 
     # Status page
 
-    @mcp.custom_route("/inbound", methods=["POST"])
-    async def inbound(request: Request) -> Response:
-        """Called by the dialplan (CURL) before it hands us an incoming call.
-        Replies "ok", or an error so the dialplan can send the call elsewhere."""
-        # Read before the token is known, so no more than the form can be.
+    async def dialplan_form(request: Request):
+        """The form a dialplan CURL posted, as a getter, or the refusal to send
+        back. The token may be a form field, so the body is read before the
+        token is known: no more than a form's worth."""
+        path = request.url.path
         body = b""
         async for chunk in request.stream():
             body += chunk
             if len(body) > INBOUND_BODY_MAX:
-                log.warning("Refused POST /inbound: body over %d bytes", INBOUND_BODY_MAX)
+                log.warning("Refused POST %s: body over %d bytes", path, INBOUND_BODY_MAX)
                 return Response("too much sent", status_code=413, media_type="text/plain",
                                 headers={"connection": "close"})
         form = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
         get = lambda key: form.get(key, [""])[0].strip()
         token_check = request.scope.get("state", {}).get("token_check")
         if token_check and not token_check(get("token")):
-            log.warning("Refused POST /inbound: %s", "wrong token" if get("token") else "no token sent")
+            log.warning("Refused POST %s: %s", path, "wrong token" if get("token") else "no token sent")
             # Plain words: the dialplan compares this reply as a quoted string.
             return Response("wrong token", status_code=401, media_type="text/plain")
+        return get
+
+    # The caller chooses their caller ID, and it ends up in the screener's prompt.
+    def caller_id(text: str) -> str:
+        return re.sub(r"[^0-9A-Za-z+ ]", "", text)[:32]
+
+    @mcp.custom_route("/expected", methods=["POST"])
+    async def expected(request: Request) -> Response:
+        """Asked by the dialplan (CURL) before it routes an incoming call: was
+        this number rung by the campaign that is live? "yes" or "no". The
+        dialplan can then skip the desk phone and hand the call to us at once."""
+        get = await dialplan_form(request)
+        if isinstance(get, Response):
+            return get
+        caller = caller_id(get("caller"))
+        answer = manager.expects_caller(caller)
+        if answer:
+            log.info("incoming call from ...%s was rung by the live campaign", caller[-3:])
+        return Response("yes" if answer else "no", media_type="text/plain")
+
+    @mcp.custom_route("/inbound", methods=["POST"])
+    async def inbound(request: Request) -> Response:
+        """Called by the dialplan (CURL) before it hands us an incoming call.
+        Replies "ok", or an error so the dialplan can send the call elsewhere."""
+        get = await dialplan_form(request)
+        if isinstance(get, Response):
+            return get
         try:
-            # The caller chooses their caller ID, and it ends up in the screener's prompt.
-            number = lambda key: re.sub(r"[^0-9A-Za-z+ ]", "", get(key))[:32]
-            call = await manager.register_inbound(get("uuid"), number("caller"), number("diverted"),
+            call = await manager.register_inbound(get("uuid"), caller_id(get("caller")), caller_id(get("diverted")),
                                                   get("profile") or "screener")
         except (ValueError, RuntimeError) as exc:
             log.warning("inbound call refused: %s", exc)
@@ -760,6 +803,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             for who, text in call["transcript"] or []
         )
         cid = call["id"]
+        owner = can_delete(request, cfg)  # stopping a call, like deleting one, is the owner's
         if cfg.recordings_dir and call["recording"]:
             # Every download sits next to the player. The recording download carries
             # the credit; the line after it is for pasting under a post.
@@ -847,7 +891,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 + (ring_you_line(brief["transfer_to"]) if brief.get("transfer_to") else "")
             )
             if call["status"] == "scheduled":
-                approval = f"<div class='approve'><h2>Scheduled</h2>{details}</div>"
+                approval = f"<div class='approve'><h2>Scheduled</h2>{details}{stop_form(cid, False) if owner else ''}</div>"
             elif approver(request):
                 remember = (
                     "<label class='check'><input type='checkbox' name='remember' value='1' checked> "
@@ -887,7 +931,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             f"<h1>{direction_icon(call)} {esc(call['callee'] or '')}</h1>"
             f"<p class='meta'>{badge(call)} <span>{esc(call['phone'])}</span> <span>{started}</span>"
             f"{f'<span>{duration(call)}</span>' if duration(call) else ''}</p>"
-            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}{approval}{audio}{related}{tries}"
+            f"{'<p class=error>' + esc(call['error']) + '</p>' if call['error'] else ''}"
+            f"{stop_form(cid, True) if owner and call['status'] in LIVE else ''}{approval}{audio}{related}{tries}"
             f"<h2>Goal</h2><p>{esc(brief['goal'])}</p>"
             f"<h2>{'What they said' if inbound else 'Answers'}</h2>"
             f"<table class='answers'>{answers or '<tr><td class=muted>none yet</td></tr>'}</table>"
@@ -930,7 +975,17 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             f"<p><b>Asks a caller who is returning a call</b></p><ul>{questions or listed([])}</ul>"
             f"<p><b>May tell someone who rings in</b></p><ul>{listed(campaign.incoming_share)}</ul>"
         )
-        action = ""
+        action = until_form = ""
+        if state != "closed" and approver(request):
+            # The end, in the server's timezone like every time on these pages.
+            stamp = lambda ts: datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%dT%H:%M")
+            now = time.time()
+            until_form = (
+                f"<form class='until' method='post' action='/campaigns/{campaign.id}/until'>"
+                f"<label>{'It ran out. Open it again until' if state == 'ended' else 'Open until'}"
+                f"<input type='datetime-local' name='until' required value='{stamp(max(campaign.closes, now + 3600))}' "
+                f"min='{stamp(now)}' max='{stamp(now + cfg.campaign_max_days * 86400)}'></label>"
+                f"<button>{'Open again' if state == 'ended' else 'Change the end'}</button></form>")
         if state == "awaiting_approval":
             action = (
                 "<div class='approve'><h2>Waiting for your approval</h2>"
@@ -945,7 +1000,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             )
         elif state == "open" and approver(request):
             action = (f"<form method='post' action='/campaigns/{campaign.id}/close'>"
-                      "<button class='secondary'>Close the campaign</button></form>")
+                      "<button class='secondary'>Close it now</button></form>")
+        action += until_form
         placed = incoming = ""
         for c in manager.campaign_calls(campaign.id):
             links = c.get("links") or {}
@@ -996,6 +1052,26 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         campaign_id = request.path_params["campaign_id"]
         if manager.close_campaign(campaign_id):
             log.info("campaign %s closed by the owner", campaign_id[:8])
+        return RedirectResponse(f"/campaigns/{campaign_id}", status_code=303)
+
+    @mcp.custom_route("/campaigns/{campaign_id}/until", methods=["POST"])
+    async def campaign_until(request: Request) -> Response:
+        if not approver(request):
+            return HTMLResponse(page("Not allowed", "<p>Changing the end needs the approval token.</p>"),
+                                status_code=403)
+        campaign_id = request.path_params["campaign_id"]
+        entered = parse_qs((await request.body()).decode(errors="replace")).get("until", [""])[0].strip()
+        try:
+            try:
+                closes = datetime.fromisoformat(entered).replace(tzinfo=tz).timestamp()
+            except ValueError:
+                raise ValueError("that isn't a date and time") from None
+            campaign = manager.set_campaign_end(campaign_id, closes, by_owner=True)
+        except ValueError as exc:
+            return HTMLResponse(page("Not changed", f"<p class='error'>The end wasn't changed: {html.escape(str(exc))}."
+                                     f"</p><p><a href='/campaigns/{html.escape(campaign_id)}'>Back</a></p>"),
+                                status_code=400)
+        log.info("campaign %s now ends %s, set by the owner", campaign_id[:8], when(campaign.closes))
         return RedirectResponse(f"/campaigns/{campaign_id}", status_code=303)
 
     @mcp.custom_route("/approved", methods=["GET", "POST"])
@@ -1075,6 +1151,21 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             log.info("call %s rejected by the owner", call_id)
         return RedirectResponse(f"/calls/{call_id}", status_code=303)
 
+    @mcp.custom_route("/calls/{call_id}/cancel", methods=["POST"])
+    async def cancel_call_page(request: Request) -> Response:
+        """Stop a call wherever it is: one that hasn't been dialled is cancelled,
+        one that is dialling or on the line is hung up. A call that has ended
+        meanwhile is left as it is; the page it goes back to says what happened."""
+        if not can_delete(request, cfg):
+            return HTMLResponse(page("Not allowed", "<p>Stopping a call needs the approval token.</p>"),
+                                status_code=403)
+        call_id = request.path_params["call_id"]
+        if await manager.cancel(call_id) is None:
+            log.info("call %s cancelled by the owner", call_id)
+        elif await manager.hang_up(call_id):
+            log.info("call %s hung up by the owner", call_id)
+        return RedirectResponse(f"/calls/{call_id}", status_code=303)
+
     @mcp.custom_route("/calls/{call_id}/delete", methods=["POST"])
     async def delete_call(request: Request) -> Response:
         if not can_delete(request, cfg):
@@ -1150,7 +1241,7 @@ FAVICON = (
 )
 SIGN_OUT = False  # set by main() when the pages need a sign-in
 APPROVALS = False  # set by main() when CALL_APPROVAL isn't off
-INBOUND_BODY_MAX = 4096  # /inbound's form: an id, two numbers, a profile and a token
+INBOUND_BODY_MAX = 4096  # a dialplan form; /inbound's is the largest: an id, two numbers, a profile and a token
 LIVE = {"queued", "dialing", "ringing", "connected"}
 WAITING = {"awaiting_approval", "scheduled"}
 
@@ -1164,6 +1255,14 @@ def can_delete(request: Request, cfg) -> bool:
     """With APPROVAL_TOKEN set, only the owner deletes calls: API_TOKEN is
     Claude's, and callers' words reach Claude."""
     return approver(request) or not cfg.approval_token
+
+
+def stop_form(cid: str, live: bool) -> str:
+    """Cancel a call that hasn't gone out, or hang up one that has."""
+    ask, label = (("Hang up this call now?", "Hang up") if live else
+                  ("Cancel this call? It will not be dialled.", "Cancel the call"))
+    return (f"<form method='post' action='/calls/{cid}/cancel' onsubmit=\"return confirm('{ask}')\">"
+            f"<button class='secondary'>{label}</button></form>")
 
 
 def delete_form(cid: str) -> str:
@@ -1277,6 +1376,7 @@ label.check {{ font-weight: normal; display: flex; gap: 8px; align-items: center
 label.check input {{ width: auto; margin: 0; }}
 form.inline {{ margin: 0; }}
 form.delete {{ margin-top: 32px; }}
+form.until input {{ width: auto; }}
 button.secondary {{ background: transparent; color: var(--bad); border: 1px solid var(--bad); }}
 .badge.live {{ color: var(--live); animation: pulse 1.5s infinite; }}
 @keyframes pulse {{ 50% {{ opacity: .45; }} }}

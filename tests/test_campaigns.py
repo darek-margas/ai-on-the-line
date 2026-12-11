@@ -8,6 +8,8 @@ import dataclasses
 import pathlib
 import time
 import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -169,6 +171,29 @@ def test_a_call_that_was_never_dialled_is_not_what_a_callback_returns(tmp_path):
     assert match(manager, campaign, VISITOR_CENTRE, "").call["id"] == gone["id"]
 
 
+def test_the_pbx_is_told_which_callers_the_live_campaign_rang(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager, approved=False)
+    motel, _ = placed(manager, campaign)
+    now = time.time()
+    waiting(manager, "02 5550 0303", "Hay Caravan Park", campaign, now, run_at=now + 86400)
+    row(manager, MOBILE, "Incoming call", campaign.id, inbound=True)
+    # Not approved yet: callers aren't told about it, and the PBX isn't either.
+    assert not manager.expects_caller(MOTEL)
+    manager.approve_campaign(campaign.id)
+    # The number dialled, however the trunk writes it.
+    assert manager.expects_caller(MOTEL) and manager.expects_caller("+61255500101")
+    # Never rung, rung by nobody, only scheduled, or a number that rang in: the usual rules.
+    for caller in ("02 5550 0999", "", "anonymous", "02 5550 0303", MOBILE):
+        assert not manager.expects_caller(caller)
+    # A line that was passed on rings back from where it ended up.
+    motel["schedule"] = {"forwarded": {"answered_as": MOBILE}}
+    manager.db.save_call(motel)
+    assert manager.expects_caller(MOBILE)
+    manager.close_campaign(campaign.id)
+    assert not manager.expects_caller(MOTEL)
+
+
 def test_incoming_calls_and_return_calls_are_not_candidates(tmp_path):
     manager = manager_for(tmp_path)
     campaign = open_one(manager)
@@ -220,6 +245,63 @@ def test_one_campaign_at_a_time_and_a_bounded_window(tmp_path):
     assert open_one(manager, name="Another").name == "Another"
 
 
+@pytest.mark.asyncio
+async def test_the_end_of_a_campaign_can_be_moved(tmp_path):
+    manager = manager_for(tmp_path)
+    campaign = open_one(manager, days=2)
+    day, now = 86400, time.time()
+    brief = Brief(goal="g", callee="Motel", opening_line="Hi, I'm Alex's assistant.", questions={"q": "q?"})
+    call = manager.start_call(MOTEL, brief, run_at=now + 3600, approved_by="owner", campaign=campaign.id)
+    said = lambda closes: f"any time until {campaigns.until_spoken(closes, manager.cfg.timezone)}"
+    assert said(campaign.closes) in call.brief.context
+
+    # Later: the campaign and the call that hasn't gone out both say the new date.
+    later = manager.set_campaign_end(campaign.id, now + 5 * day)
+    assert later.closes == now + 5 * day and later.approved is not None
+    assert said(later.closes) in call.brief.context and call.brief.context.count("Ringing back: ") == 1
+    assert said(later.closes) in manager.db.get_call(call.id)["brief"]["context"]
+    # Earlier works the same way.
+    assert manager.set_campaign_end(campaign.id, now + day).closes == now + day
+    assert said(now + day) in call.brief.context
+
+    # A client stays within the longest window the owner could have approved; the owner counts from now.
+    most = manager.cfg.campaign_max_days * day
+    old = manager.get_campaign(campaign.id)
+    old.created -= 3 * day
+    manager.db.save_campaign(old.to_row())
+    with pytest.raises(ValueError, match="when it was opened"):
+        manager.set_campaign_end(campaign.id, now + most - day)
+    assert manager.set_campaign_end(campaign.id, now + most - day, by_owner=True).is_live()
+    with pytest.raises(ValueError, match="from now"):
+        manager.set_campaign_end(campaign.id, now + most + day, by_owner=True)
+    with pytest.raises(ValueError, match="in the future"):
+        manager.set_campaign_end(campaign.id, now - 1)
+    with pytest.raises(ValueError, match="no campaign"):
+        manager.set_campaign_end("nope", now + day)
+
+    # One that ran out by itself opens again, unless another has been opened since.
+    ended = manager.get_campaign(campaign.id)
+    ended.closes = now - 60
+    manager.db.save_campaign(ended.to_row())
+    assert manager.live_campaign() is None
+    assert manager.set_campaign_end(campaign.id, now + day).is_live()
+    ended.closes = now - 60
+    manager.db.save_campaign(ended.to_row())
+    other = open_one(manager, name="Another")
+    with pytest.raises(ValueError, match="one campaign at a time"):
+        manager.set_campaign_end(campaign.id, now + day)
+    manager.close_campaign(other.id)
+    manager.set_campaign_end(campaign.id, now + day)
+
+    # Closed by hand: the call still goes out, without an offer nobody could take up, and it stays closed.
+    manager.close_campaign(campaign.id)
+    assert "Ringing back" not in call.brief.context
+    assert "Ringing back" not in manager.db.get_call(call.id)["brief"]["context"]
+    with pytest.raises(ValueError, match="stays closed"):
+        manager.set_campaign_end(campaign.id, now + day, by_owner=True)
+    await manager.cancel(call.id)
+
+
 def test_approval_off_opens_a_campaign_approved(tmp_path):
     manager = manager_for(tmp_path, call_approval="off", approval_token="")
     assert open_one(manager, approved=False).is_live()
@@ -230,6 +312,15 @@ def test_screener_additions_use_only_the_incoming_side():
     paragraph, questions, share = screener_additions(campaign, "Alex")
     assert "Smith" not in paragraph + repr(questions) + repr(share)
     assert share == ["what the earlier calls were about: tours", "two adults"]
+
+
+def test_a_caller_who_wants_ringing_back_is_asked_when_by_the_assistant():
+    """The return call is placed by the agent, so it asks for itself and not
+    for the owner. In a test on 7 December the caller had to offer the time."""
+    campaign = new_campaign("n", "tours", 1, {"price": "how much"}, [], [], True)
+    paragraph, _, _ = screener_additions(campaign, "Alex")
+    assert "good time for me to ring you back" in paragraph
+    assert "not Alex's" in paragraph
 
 
 # ---- calls placed for a campaign ----
@@ -577,8 +668,27 @@ async def test_tools_and_pages(tmp_path):
     waiting = client.get(f"/calls/{proposed}", headers=as_owner).text
     assert "The server built this brief" in waiting and "not the one that rang in" in waiting
 
+    # The end: the client by tool, the owner on the page, in the server's timezone.
+    moved = await tool(mcp, "set_campaign_end")(cid, 4)
+    assert moved["state"] == "open" and abs(manager.get_campaign(cid).closes - time.time() - 4 * 86400) < 5
+    assert "CAMPAIGN_MAX_DAYS" in (await tool(mcp, "set_campaign_end")(cid, 400))["error"]
+    assert "name='until'" not in client.get(f"/campaigns/{cid}", headers=as_claude).text
+    assert "name='until'" in client.get(f"/campaigns/{cid}", headers=as_owner).text
+    zone = ZoneInfo(manager.cfg.timezone)
+    wanted = (datetime.now(zone) + timedelta(days=6)).replace(second=0, microsecond=0)
+    form = {"until": wanted.strftime("%Y-%m-%dT%H:%M")}
+    assert client.post(f"/campaigns/{cid}/until", data=form, headers=as_claude).status_code == 403
+    assert client.post(f"/campaigns/{cid}/until", data=form, headers=as_owner).status_code == 303
+    assert manager.get_campaign(cid).closes == wanted.timestamp()
+    for bad in ("soon", "2001-01-01T10:00"):
+        refused = client.post(f"/campaigns/{cid}/until", data={"until": bad}, headers=as_owner)
+        assert refused.status_code == 400 and "wasn't changed" in refused.text
+    assert manager.get_campaign(cid).closes == wanted.timestamp()
+
     assert (await tool(mcp, "close_campaign")(cid)) == {"closed": True}
     assert (await tool(mcp, "list_campaigns")())[0]["state"] == "closed"
+    assert "error" in await tool(mcp, "set_campaign_end")(cid, 1)
+    assert "name='until'" not in client.get(f"/campaigns/{cid}", headers=as_owner).text
     late = await tool(mcp, "place_call")(phone=MOTEL, callee="Motel", goal="g", opening_line="Hi, assistant here",
                                          questions=[], campaign_id=cid)
     assert "error" in late

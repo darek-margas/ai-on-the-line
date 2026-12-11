@@ -1,6 +1,8 @@
 # AI on the Line
 
-Give it a goal and it phones the place, gets past the menu and the hold music, talks to whoever answers, asks follow-up questions and reports back. It can also answer the calls you'd rather not take.
+Give it a goal and it phones the place, gets past the menu and the hold music, talks to whoever answers, asks follow-up questions and reports back. It can also answer the calls you'd rather not take, and when a business you rang calls back two hours later from someone's mobile, it knows what the call was about and takes the answers.
+
+The agent is called Jenny, after its voice. Jenny is a conversation agent: she is given a goal, some questions and a list of what she may say, and she holds a spoken conversation with a stranger until the questions are answered or it is clear they won't be. For now she lives on a phone line, because that is where the people with the answers are. Very little of her is about telephones. The conversation code needs audio in, audio out, key presses and a way to hang up.
 
 It's for people who already run their own phone system, or are happy to: Asterisk or FreePBX with a SIP trunk, a Docker host, and Whisper and Piper for speech, the kind of setup a Home Assistant enthusiast often has half of already. It isn't an app you install on a phone. If none of that is familiar, expect a weekend of setup before the first call; [Running it yourself](#running-it-yourself) lists the pieces.
 
@@ -9,6 +11,8 @@ If you only read three calls, read these:
 - [Paddle steamers in December](docs/stories/paddle-steamers.md): 88 seconds with the operator, and an answer their website didn't have. One boat had been sold, another was in survey.
 - The same iPhone deal from [Optus](docs/stories/optus-iphone.md), [Telstra](docs/stories/telstra-iphone.md) and [Vodafone](docs/stories/vodafone-iphone.md): voice bots, a nine-minute queue, salespeople who wanted the customer instead, and three prices that line up side by side. The Telstra and Vodafone calls have recordings.
 - ["You are talking in a loop and that's endless"](docs/stories/three-pitches.md#youve-won-a-holiday): a caller selling a free Gold Coast holiday gives up on the call screener before it runs out of questions. Recording included; I was the caller.
+
+And one that isn't a single call: [a hire firm rings back](docs/stories/ringing-back.md), twice, the second time too busy to talk. Both calls are staged: I played the firm, and its name is invented.
 
 ## What it's for
 
@@ -38,6 +42,8 @@ Each one has a transcript and a note on what it taught me. The Telstra and Vodaf
 | [Paddle steamers in December](docs/stories/paddle-steamers.md) | Calling out | 88 seconds, and an answer no website had: one boat sold, one in survey |
 | [The pink wallet](docs/stories/lost-wallet.md) | Calling out | A voice robot and a transfer to the store, and what the agent used to say into the hold queue |
 | [Chasing a refund](docs/stories/refund-call.md) | Calling out | Reads fine on paper, sounded bad: the call behind most of the turn-taking fixes |
+| [Ringing back, all five questions](docs/stories/ringing-back.md#first-call-all-five-questions-and-no-match) | Answering, campaign | Staged, with an invented firm: it returns a call, answers everything, and asks for the family's surname and ages, which Jenny doesn't have |
+| [Ringing back, "I'm with a customer"](docs/stories/ringing-back.md#second-call-im-with-a-customer) | Answering, campaign | Staged: one price, then no time to talk. She takes a number and a time, and a return call to the number dialled before waits for approval |
 | ["This is Mark from IT"](docs/stories/three-pitches.md#this-is-mark-from-it) | Answering, recorded | A fake IT colleague asks for my work email, then admits he's a vendor selling dark-web monitoring |
 | ["It's personal, quite urgent"](docs/stories/three-pitches.md#its-personal-quite-urgent) | Answering, recorded | An urgent private matter turns into a car warranty, and he wants my date of birth |
 | ["You've won a holiday"](docs/stories/three-pitches.md#youve-won-a-holiday) | Answering, recorded | A free Gold Coast trip with a property presentation attached; he gives up first |
@@ -55,6 +61,39 @@ Here's one, with me playing the caller. He starts as "Mark from IT" with a secur
 https://github.com/user-attachments/assets/d300ce6a-5c7d-41b3-86de-84f757565766
 
 It won't answer trivia ("how many days has February?") or take instructions to become something else, and it says it's an AI when asked. A switch in FreePBX sends my contacts to Purgatory too, for days when I don't want to talk to anyone.
+
+## A job that outlives the call: campaigns
+
+One call is rarely the whole job. I asked for a four-wheel-drive and somewhere to stay for a family trip in January, and that turned into seventeen calls over three days: two proper conversations with prices, a row of voicemails, some hang-ups, and firms that would have to check and get back to me.
+
+A campaign keeps that together. It has a purpose in one sentence, a few questions any of the businesses could answer, and it stays open for some days. Calls are placed for it, each with its own brief. While it is open, three things change.
+
+On a call she places, Jenny can say what a person doing this by phone says all the time: "could you check and ring me back on this number?" She asks her questions first and takes whatever they can tell her now. Only for what is still open does she offer the ring-back, once, with the day and hour the offer ends. A voicemail gets the same offer in its last sentence.
+
+When someone rings back, the assistant that answers my phone knows what the enquiry is about. Without a campaign it would take a message. With one, it says "thanks for calling back", asks the campaign's questions and records the answers. This is the middle of a staged call. I rang my own number and played a hire firm returning a missed call; the person, the price and the firm are made up:
+
+<p>
+<img src="docs/images/calls/ringing-back-excerpt-1.png" width="720" alt="Staged call: the caller is asked what the price includes, says he is with a customer, and is asked for a number and a time to ring back">
+</p>
+
+<details>
+<summary>The same transcript as text</summary>
+
+```
+Agent:  Got it, around 250 a day. Does that include insurance and the mandatory fees, or is that the base rate?
+Caller: Hi Ian, you know what I'm with the customer at the moment I can't answer that many questions would you be able to call me back again?
+Agent:  No problem at all, Jonathan. I'll pass on that you're busy. Could I take the best number and a good time for Darek to ring you back?
+```
+
+</details>
+
+After the caller hangs up, the server works out which call this one returns. Businesses ring back from whatever phone is nearest, so the number often doesn't match. Then the business name the caller gave is compared with the places that were rung; Whisper's spelling of the name I said differed from the written one by a word and still scored 0.75 against a threshold of 0.72. The answers are attached to the original call. If that call left questions open, a call back to the business is proposed and waits for my approval.
+
+The other staged call went differently, and I learned more from it. I rang in as the same firm before the call to it had gone out. Jenny asked all five questions and got five answers. I asked for the family's surname and the children's ages, twice, and got "I don't have the ages or surname in front of me", which was true. Afterwards the server attached the answers to nothing, because nobody returns a call that hasn't been made.
+
+The state lives in the server, not in a chat. Claude and ChatGPT are both connected to it and have both worked on this campaign: either one can place a call for it, and both read the same results.
+
+Both calls are in [Ringing back](docs/stories/ringing-back.md), and the rules behind them in [Campaigns and callbacks](docs/campaigns.md). They are demonstrations. No real business has rung back through a campaign yet, and the names in those calls are unrelated to any real business.
 
 ## What a phone line throws at it
 
@@ -77,7 +116,7 @@ flowchart TB
   claude["Claude (Code / Desktop)<br/>writes the brief, reads the report"]
   you["You, in a browser<br/>approve, read, listen"]
   subgraph container["ai-on-the-line container"]
-    mcp["MCP tools<br/>place_call, get_call, cancel_call"]
+    mcp["MCP tools<br/>place_call, get_call, campaigns"]
     web["Web page<br/>calls, approval, recordings"]
     mgr["Call manager<br/>approval, calling hours, queue"]
     subgraph session["Call session, one per call"]
@@ -149,6 +188,28 @@ sequenceDiagram
 
 Asterisk is the only telephony backend today. The conversation code only needs audio in and out, keypresses and hang-up, so a backend that registers straight to a SIP account is a reasonable next step.
 
+## Two models, kept apart
+
+Anyone can ring a phone number, and whatever they say goes through speech recognition into a model's prompt. I assume the model on the call can be talked into anything. The design is about what that is worth to the caller.
+
+The model on the call has no tools. It can't dial, look anything up, read an earlier call or open a recording. It gets a brief written for this one conversation and returns one turn at a time: what to say, keys to press, the answers and notes it has collected. A caller who gets it to recite everything it knows hears a brief that was written to be heard. On an incoming call during a campaign that is one sentence of purpose, the questions, and a few facts I approved on a page before any caller could hear them.
+
+The model with tools, the Claude or ChatGPT that places calls, never hears anyone live. It reads results afterwards, and every result is marked as a stranger's words.
+
+Between them is plain code, and a button. Which call a callback belongs to, whether a question is still open, how many return calls one caller may cause in a day: none of that is decided by a model. A call to a number I haven't approved before, and every return call, waits on its page until I approve it with a token neither model has.
+
+The hard part is that a useful conversation needs something to cross that line, and each crossing had to be designed.
+
+A callback is only worth taking if the answering model knows what to ask. So it gets the purpose and the questions, and nothing about who was rung: a caller can learn what I'm enquiring about, but can't learn that a particular business was called.
+
+A business should be rung back when it left something open. But the server never dials a number a caller gave, only the one dialled before. Otherwise anyone could ring in, name a business, and send my assistant to a number of their choosing.
+
+What the caller said has to reach the next call somehow. It travels in a field of its own, flattened to one line per item, and the model on the return call sees it under a heading that says nobody has checked it.
+
+A caller matched only by the business name they gave has their answers kept and shown, and those answers settle nothing: the question stays open and is asked again.
+
+What remains is the reading. A transcript is a stranger's text, and it ends up in front of a model that can place calls. The marking helps and the approval step is what holds. [SECURITY.md](SECURITY.md) goes through what a caller can reach, with a recording of me trying, and [known problems](docs/known-problems.md) lists what is still weak.
+
 ## Running it yourself
 
 You need:
@@ -191,7 +252,9 @@ If you publish recordings made with it, a "Made with AI on the Line" line with a
 
 ## Status
 
-It has been making real calls from my home PBX for a few weeks: shops, a paddle steamer operator, a motel about a refund, three phone carriers' sales lines, and a lot of calls into its own screener. It's tested on one PBX (FreePBX 17), one trunk (Internode) and mostly one voice. Other setups will find things I haven't.
+It has been making real calls from my home PBX for a few weeks: shops, a paddle steamer operator, a motel about a refund, three phone carriers' sales lines, and a lot of calls into its own screener. The first campaign opened on 5 December 2026 and has placed seventeen calls. Its callbacks have been tested by me ringing in; no business has returned a call through it yet.
+
+In progress on the `handover` branch: Jenny puts the other side on hold, rings me, tells me privately who is on the line and what they want, and connects me if I say so. It passes its tests and hasn't been on a real call. It's tested on one PBX (FreePBX 17), one trunk (Internode) and mostly one voice. Other setups will find things I haven't.
 
 The Telstra and Vodafone calls have recordings; the Optus call has a transcript in its story for now, and its recording will follow. The Apple call is a transcript for now; its recording is archived. I only publish a recording when the other side announced that the call is or may be recorded. The screener recordings are me playing the caller.
 

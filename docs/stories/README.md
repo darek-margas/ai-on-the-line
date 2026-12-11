@@ -18,6 +18,8 @@ The call screener, Purgatory, answers the calls I'd rather not take. [Three pitc
 
 [Talking the screener out of its brief](prompt-injection.md) is me trying prompt injection by phone: asking it to drop its instructions, read out its brief and the last call, and claiming to be the owner.
 
+[Ringing back](ringing-back.md) is the screener during a campaign. Both calls are staged: I rang in twice as an invented hire firm returning a missed call, once answering every question and fishing for the family's details, once too busy to talk. It shows what the model on the phone is given, and what the server decides after the caller has hung up.
+
 The screener calls have recordings: I was the caller. The Telstra and Vodafone calls have recordings; the Optus call has a transcript for now, and its recording will follow. The Apple call is a transcript for now; its recording is archived.
 
 ---
