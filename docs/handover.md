@@ -117,7 +117,9 @@ Then `place_call(..., transfer_to="handover_01")`. `get_status` lists each phone
 
 Until a call is dialled the phone can be changed or taken off: `set_transfer_to(call_id, "handover_02")` over MCP, or the drop-down on the call's page, which only the owner gets. Once it is ringing it stays as it was.
 
-Whoever answers that phone is treated as the owner: the agent announces them by `OWNER_NAME` and takes what they say as instructions. List only phones you answer yourself.
+A phone that someone else answers for you takes their name in the middle: `HANDOVER_03=Sam's mobile, Sam, 0491 570 110`. On a call sent there the agent says "Alex can't come to the phone, but I'll bring Sam in", greets Sam as "Alex's assistant", tells the callee "Sam's on the line now", and writes Sam's lines into the transcript under Sam's name. It never says the owner is coming.
+
+Sam's words count as the owner's for that call: they are instructions to the agent, and what Sam allows aloud may be shared. That comes from the phone line, as it does for the owner, so list only phones answered by people you'd let speak for you. `get_status` shows such a phone with `answered_by`.
 
 ## Not done
 

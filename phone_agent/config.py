@@ -4,6 +4,7 @@
 
 import os
 import re
+from typing import NamedTuple
 from dataclasses import dataclass, field
 
 from .dialing import TYPES, DialRules
@@ -113,8 +114,8 @@ class Config:
     owner_bio: str = ""
     # The agent's own name, given when someone asks for it. Empty: "I'm <owner>'s assistant".
     agent_name: str = "Jenny"
-    # Bringing the owner into a call (handover.py). handover_to: id -> (name,
-    # number) for each HANDOVER_nn setting; a call may only name one of these.
+    # Bringing the owner into a call (handover.py). handover_to: id -> HandoverPhone
+    # for each HANDOVER_nn setting; a call may only name one of these.
     agent_name_variants: tuple = ()  # how speech recognition spells the name
     handover_to: dict = None
     handover_answer_seconds: int = 30
@@ -253,22 +254,31 @@ class Config:
         )
 
 
+class HandoverPhone(NamedTuple):
+    name: str  # what the phone is called: "Desk phone"
+    number: str
+    person: str = ""  # who answers it, when that isn't the owner
+
+
 def _handover_targets(environ) -> dict:
-    """HANDOVER_01=Desk phone, 101 -> {"handover_01": ("Desk phone", "101")}.
+    """HANDOVER_01=Desk phone, 101 -> {"handover_01": HandoverPhone("Desk phone", "101")}.
     One setting per phone, as many as you like. The id is the setting's own
     name, so it stays the same when another line is added or removed, and a
-    call scheduled for one phone can't end up ringing another."""
+    call scheduled for one phone can't end up ringing another. A name in the
+    middle, HANDOVER_03=Sam's mobile, Sam, 0491 570 110, is the person who
+    answers that phone when it isn't the owner."""
     targets = {}
     for key in sorted(environ):
         if not re.fullmatch(r"HANDOVER_\d+", key) or not environ[key].strip():
             continue
-        name, comma, number = environ[key].rpartition(",")
-        name, number = " ".join(name.split()), number.strip()
-        if not comma or not name or not number:
-            raise RuntimeError(f"{key} must be a name, a comma and a number, like: {key}=Desk phone, 101")
-        if any(name.lower() == other.lower() for other, _ in targets.values()):
+        parts = [" ".join(part.split()) for part in environ[key].split(",")]
+        if len(parts) not in (2, 3) or not all(parts):
+            raise RuntimeError(f"{key} must be a name and a number, like {key}=Desk phone, 101, or with the "
+                               f"person who answers it in the middle: {key}=Sam's mobile, Sam, 0491 570 110")
+        name, number, person = parts[0], parts[-1], parts[1] if len(parts) == 3 else ""
+        if any(name.lower() == other.name.lower() for other in targets.values()):
             raise RuntimeError(f"{key}: the name {name!r} is used by another HANDOVER setting")
-        targets[key.lower()] = (name, number)
+        targets[key.lower()] = HandoverPhone(name, number, person)
     return targets
 
 

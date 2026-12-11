@@ -14,6 +14,7 @@ import pytest
 
 from phone_agent import audiosocket as ass
 from phone_agent import handover
+from phone_agent.config import HandoverPhone as Phone
 from phone_agent.calls import CallManager
 from phone_agent.db import Database
 from phone_agent.dialog import Brief, Turn, turn_schema
@@ -174,7 +175,8 @@ def loud_is_speech():
 
 
 async def start(tmp_path, speech, dialog, owner_answers=True, **changes):
-    cfg = dataclasses.replace(make_config(tmp_path), handover_to={"handover_01": ("Desk", "7001")}, agent_name="Jenny",
+    changes = {"handover_to": {"handover_01": Phone("Desk", "7001")}, **changes}
+    cfg = dataclasses.replace(make_config(tmp_path), agent_name="Jenny",
                               agent_name_variants=("Jenni",), handover_answer_seconds=1, **changes)
     manager = CallManager(cfg, Database(cfg.data_dir), speech, dialog, None)
     server = await asyncio.start_server(manager.handle_audiosocket, "127.0.0.1", 0)
@@ -314,7 +316,7 @@ async def test_owner_says_carry_on_and_callee_hanging_up_ends_it(tmp_path, loud_
 
 @pytest.mark.asyncio
 async def test_transfer_to_must_be_a_name_the_server_knows(tmp_path):
-    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    phones = {"handover_01": Phone("Desk phone", "7001"), "handover_02": Phone("Alex Mobile", "0491 570 156")}
     cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
     manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
     brief = lambda to: Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"}, transfer_to=to)
@@ -340,12 +342,14 @@ async def test_transfer_to_must_be_a_name_the_server_knows(tmp_path):
 def test_handover_phones_come_from_numbered_settings():
     from phone_agent.config import _handover_targets
     env = {"HANDOVER_02": "Alex Mobile, 0491 570 156", "HANDOVER_01": " Desk  phone , 101", "HANDOVER_03": "",
-           "HANDOVER_ANSWER_SECONDS": "30", "HANDOVER_10": "Beach house, kitchen, 02 5550 0142"}
-    assert _handover_targets(env) == {"handover_01": ("Desk phone", "101"), "handover_02": ("Alex Mobile", "0491 570 156"),
-                                      "handover_10": ("Beach house, kitchen", "02 5550 0142")}
+           "HANDOVER_ANSWER_SECONDS": "30", "HANDOVER_10": "Sam's mobile,  Sam , 0491 570 110"}
+    assert _handover_targets(env) == {"handover_01": Phone("Desk phone", "101"), "handover_02": Phone("Alex Mobile", "0491 570 156"),
+                                      "handover_10": Phone("Sam's mobile", "0491 570 110", "Sam")}
     assert _handover_targets({}) == {}
     with pytest.raises(RuntimeError, match="HANDOVER_01=Desk phone, 101"):
         _handover_targets({"HANDOVER_01": "101"})
+    with pytest.raises(RuntimeError, match="in the middle"):
+        _handover_targets({"HANDOVER_01": "Beach house, kitchen, Sam, 101"})
     with pytest.raises(RuntimeError, match="used by another"):
         _handover_targets({"HANDOVER_01": "Desk, 101", "HANDOVER_02": "desk, 102"})
 
@@ -767,7 +771,7 @@ async def test_the_call_page_names_the_phone_and_its_number(tmp_path):
 
     from phone_agent.server import build_app
 
-    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    phones = {"handover_01": Phone("Desk phone", "7001"), "handover_02": Phone("Alex Mobile", "0491 570 156")}
     cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
     manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
     brief = Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"}, transfer_to="Alex mobile")
@@ -787,7 +791,7 @@ async def test_the_phone_can_be_changed_while_the_call_waits(tmp_path):
 
     from phone_agent.server import build_app
 
-    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    phones = {"handover_01": Phone("Desk phone", "7001"), "handover_02": Phone("Alex Mobile", "0491 570 156")}
     cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
     manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
     brief = Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"})
@@ -837,3 +841,54 @@ async def test_the_callee_on_hold_gets_the_loop_with_the_line(tmp_path, loud_is_
         handover.hold_loop = real
         server.close()
     assert made == [320 * 10 * 2 * 2]  # both sentences of the line, synthesised once
+
+
+@pytest.mark.asyncio
+async def test_someone_else_answering_the_phone_is_named_in_the_owners_place(tmp_path, loud_is_speech):
+    """Sam's phone is on the list: Sam is rung, greeted, announced and written down as Sam, not as Alex."""
+    dialog = Dialog()
+    seen = {}
+    real_turn, real_briefing = dialog.next_turn, dialog.briefing_turn
+
+    async def next_turn(*args, joins="", **more):
+        seen["turn"] = joins
+        return await real_turn(*args, **more)
+
+    async def briefing_turn(*args, joins="", **more):
+        seen["briefing"] = joins
+        return await real_briefing(*args, **more)
+
+    dialog.next_turn, dialog.briefing_turn = next_turn, briefing_turn
+    manager, server, pbx, call = await start(
+        tmp_path, Speech(["Can I speak to the customer?"], ["Put me through"]), dialog,
+        handover_to={"handover_01": Phone("Sam's mobile", "7001", "Sam")})
+    try:
+        await until(lambda: pbx.owner is not None, what="Sam being rung")
+        await until(lambda: said(call, "agent", "[privately to Sam] They want the account holder"), what="the briefing")
+        pbx.owner.speak()  # "Put me through"
+        await until(lambda: said(call, "agent", "Sam's on the line now"), what="the join line")
+        pbx.owner.hang_up()
+        await asyncio.wait_for(call.done.wait(), 20)
+    finally:
+        server.close()
+    saved = manager.db.get_call(call.id)
+    spoken = " | ".join(text for who, text in saved["transcript"] if who == "agent")
+    assert seen == {"turn": "Sam", "briefing": "Sam"}
+    assert "rang Sam]" in spoken and "Hi Sam, it's Alex's assistant." in spoken and "Sam's on the line now." in spoken
+    assert "Hi Alex" not in spoken and "Alex's on the line" not in spoken
+    assert any("Sam joined the call" in n for n in saved["notes"])
+    assert manager.handover_person("handover_01") == "Sam"
+
+
+def test_the_model_is_told_who_is_on_the_line_and_for_whom():
+    from phone_agent import dialog as d
+
+    rule = d.HANDOVER_RULE.format(owner="Alex", person="Sam", line="x") + d.STAND_IN_RULE.format(owner="Alex", person="Sam")
+    assert "Sam can be rung" in rule and "asks for Alex, the customer" in rule and "Sam is not Alex" in rule
+    briefing = d.BRIEFING_PROMPT.format(owner="Alex", person="Sam")
+    assert briefing.startswith("You are Alex's AI phone assistant. You were on a call for Alex")
+    assert "talking to Sam privately" in briefing and "Sam's reply is given" in briefing
+    three = d.CONFERENCE_PROMPT.format(owner="Alex", person="Sam", must_not="m")
+    assert three.startswith("You are Alex's AI phone assistant") and "Only Sam's lines are requests" in three
+    # With the owner on the line nothing changes from before.
+    assert "{" not in d.BRIEFING_PROMPT.format(owner="Alex", person="Alex")

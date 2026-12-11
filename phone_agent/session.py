@@ -453,6 +453,7 @@ class CallSession:
         send_dtmf=None,
         max_hold_seconds: int = 1800,
         bring_owner=None,
+        joins: str = "",
         hang_up_leg=None,
         agent_names: tuple[str, ...] = (),
     ):
@@ -460,6 +461,9 @@ class CallSession:
         # Bringing the owner in (handover.py). bring_owner() rings them and
         # returns their line, or None; without it the call is ours alone.
         self.bring_owner = bring_owner
+        # Who is rung, when that phone is answered by someone other than the
+        # owner: named in the owner's place. "" when it is the owner.
+        self.joins = joins
         self.hang_up_leg = hang_up_leg
         self.agent_names = agent_names
         self.mode = "call"  # "hold": the callee waits while we talk to the owner; "conference": all three
@@ -1172,6 +1176,8 @@ class CallSession:
         call = self.call
         # Only passed when it applies: a dialog that never brings anyone in needn't know the word.
         more = {"bring_owner": True} if self._can_bring_owner() else {}
+        if self.joins:
+            more["joins"] = self.joins
         task = asyncio.ensure_future(self.dialog.next_turn(
             call.brief, call.transcript, call.answers, event + self._call_length(), call.notes,
             on_sentence=self._say_streamed, **more,

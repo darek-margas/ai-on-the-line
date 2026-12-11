@@ -387,7 +387,10 @@ class Handover:
     def __init__(self, session: "CallSession"):
         self.s = session
         self.call = session.call
-        self.owner = session.call.owner
+        # The person on the second line: the owner, or whoever answers that phone for them.
+        self.stand_in = getattr(session, "joins", "")
+        self.owner = self.stand_in or session.call.owner
+        self.more = {"joins": self.stand_in} if self.stand_in else {}
         self.names = session.agent_names
         from .session import split_sentences  # session imports this module
         self.split = split_sentences
@@ -546,8 +549,9 @@ class Handover:
         s, call, leg = self.s, self.call, self.leg
         deadline = time.monotonic() + BRIEFING_MAX_SECONDS
         # The first words don't wait for a model: who is on hold.
-        await self._say_to_owner(f"Hi {self.owner}, it's your assistant. I have {call.brief.callee} on hold.")
-        reply = await s.dialog.briefing_turn(call.brief, list(call.transcript), dict(call.answers), list(call.notes))
+        await self._say_to_owner((f"Hi {self.owner}, it's {call.owner}'s assistant. " if self.stand_in else f"Hi {self.owner}, it's your assistant. ")
+                                 + f"I have {call.brief.callee} on hold.")
+        reply = await s.dialog.briefing_turn(call.brief, list(call.transcript), dict(call.answers), list(call.notes), **self.more)
         await self._say_to_owner(reply["say"])
         quiet = 0
         while time.monotonic() < deadline:
@@ -574,7 +578,7 @@ class Handover:
             decision, message = quick_decision(text, self.names), ""
             if decision is None:
                 reply = await s.dialog.briefing_turn(call.brief, list(call.transcript), dict(call.answers),
-                                                     list(call.notes), heard=text)
+                                                     list(call.notes), heard=text, **self.more)
                 decision, message = reply["decision"], reply["message"].strip()
                 # The model took its time. Whoever hung up meanwhile decides it.
                 if s.hung_up:
@@ -673,7 +677,7 @@ class Handover:
             if not addressed(text, self.names) or s.hung_up or leg.gone:
                 continue  # whoever hung up: that is next in line, and no model is asked first
             reply = await s.dialog.conference_turn(call.brief, list(call.transcript), dict(call.answers),
-                                                   list(call.notes), request=text)
+                                                   list(call.notes), request=text, **self.more)
             # The answer took a model call. Look again before acting on it: a
             # line that has gone, a request grown old, or the owner having said
             # something newer, which is what gets answered next.

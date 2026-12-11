@@ -1063,13 +1063,20 @@ class CallManager:
         """One of the server's HANDOVER phones as (id, name, number), found by
         its id ("handover_01") or by its name, whatever the capitals."""
         asked = " ".join((asked or "").lower().split())
-        for id_, (name, number) in (self.cfg.handover_to or {}).items():
-            if asked and asked in (id_, name.lower()):
-                return id_, name, number
+        for id_, phone in (self.cfg.handover_to or {}).items():
+            if asked and asked in (id_, phone.name.lower()):
+                return id_, phone.name, phone.number
         return None
 
+    def handover_person(self, transfer_to: str) -> str:
+        """Who answers that phone when it isn't the owner: they are named on
+        the call in the owner's place. "" for the owner, or no such phone."""
+        target = self.handover_target(transfer_to)
+        person = self.cfg.handover_to[target[0]].person if target else ""
+        return "" if person.lower() == self.cfg.owner_name.lower() else person
+
     def no_such_phone(self, asked: str) -> str:
-        known = "; ".join(f"{id_} ({name})" for id_, (name, _) in (self.cfg.handover_to or {}).items())
+        known = "; ".join(f"{id_} ({phone.name})" for id_, phone in (self.cfg.handover_to or {}).items())
         return (f"transfer_to {asked!r} isn't one of this server's HANDOVER phones"
                 + (f": {known}" if known else ": none are set, so no call can bring the owner in"))
 
@@ -1176,6 +1183,7 @@ class CallManager:
             barge_in=self.cfg.barge_in,
             send_dtmf=send_dtmf,
             bring_owner=(lambda: self.ring_owner(call)) if self.handover_number(call.brief) else None,
+            joins=self.handover_person(call.brief.transfer_to) if self.handover_number(call.brief) else "",
             hang_up_leg=self.ari.hangup if self.ari else None,
             agent_names=tuple(n for n in (self.cfg.agent_name, *self.cfg.agent_name_variants) if n) or ("assistant",),
         )

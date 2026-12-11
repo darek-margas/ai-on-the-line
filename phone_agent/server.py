@@ -238,7 +238,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             campaign_id: The open campaign this call belongs to (open_campaign). The campaign's may_share is added to this call's, and if the callee rings back, their call is matched to this one.
             retry_times: Dial again up to this many times (max 5) if the call doesn't connect: busy, no answer, switched off, a passing network fault. It stays one call with one call_id; get_call shows each attempt. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service, when the network refuses twice the same way, or when the next try would fall outside calling hours.
             retry_interval_minutes: Minutes between attempts, 5 to 1440.
-            transfer_to: Let the agent bring the owner into the call: one of the owner's phones that get_status lists under handover_targets, by its id (e.g. "handover_01"). When the owner says where to ring them ("on the desk phone", "my mobile"), match that to a name in the list and pass its id; if none fits or two could, ask. You never see or supply the number: the server holds it. When the callee asks for the owner or account holder, or won't talk to an AI, the agent puts them on hold, rings the owner there, says privately who is waiting and why, and the owner joins, tells it to carry on, or gives it something to say. Use it for agencies and call centres that may insist on the account holder, and only when the owner can pick up while the call runs. Put in context what the owner would need to be told. Leave it out otherwise.
+            transfer_to: Let the agent bring the owner into the call: one of the phones that get_status lists under handover_targets, by its id (e.g. "handover_01"). A phone with answered_by belongs to someone who speaks for the owner: that person is brought in and named on the call, so pick it only when the owner says to ring them. When the owner says where to ring them ("on the desk phone", "my mobile"), match that to a name in the list and pass its id; if none fits or two could, ask. You never see or supply the number: the server holds it. When the callee asks for the owner or account holder, or won't talk to an AI, the agent puts them on hold, rings the owner there, says privately who is waiting and why, and the owner joins, tells it to carry on, or gives it something to say. Use it for agencies and call centres that may insist on the account holder, and only when the owner can pick up while the call runs. Put in context what the owner would need to be told. Leave it out otherwise.
         """
         return start_call(
             phone, callee, goal, opening_line, {q.name: q.description for q in questions},
@@ -568,7 +568,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             "max_call_minutes_limit": MAX_CALL_MINUTES,
             "max_retries": MAX_RETRIES,
             # Ids and names only: the numbers stay on the server and its pages.
-            "handover_targets": [{"id": id_, "name": name} for id_, (name, _) in (cfg.handover_to or {}).items()],
+            "handover_targets": [{"id": id_, "name": phone.name, **({"answered_by": phone.person} if phone.person else {})}
+                                 for id_, phone in (cfg.handover_to or {}).items()],
             "recordings": bool(cfg.recordings_dir),
             "pbx_events": ("connected" if manager.events.connected else "not connected: a call that doesn't "
                            "connect is reported without the network's reason") if manager.events else "off",
@@ -757,16 +758,19 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             return (f"<p>Was set to ring you on <b>{html.escape(transfer_to)}</b> to bring you in, "
                     "but that phone is no longer in the settings, so it won't.</p>")
         id_, name, number = target
-        return (f"<p>May put them on hold and ring you on <b>{html.escape(name)}</b> "
-                f"({html.escape(number)}, {html.escape(id_)}) to bring you in.</p>")
+        person = manager.handover_person(id_)
+        return (f"<p>May put them on hold and ring {html.escape(person) if person else 'you'} on <b>{html.escape(name)}</b> "
+                f"({html.escape(number)}, {html.escape(id_)}) to bring {'them' if person else 'you'} in"
+                + (f". {html.escape(person)} speaks for you on the call" if person else "") + ".</p>")
 
     def handover_form(cid: str, transfer_to: str) -> str:
         """The owner's control on a waiting call: which phone to be rung on, or none."""
         esc, current = html.escape, manager.handover_target(transfer_to)
         options = "".join(
             f"<option value='{esc(id_)}'{' selected' if current and current[0] == id_ else ''}>"
-            f"{esc(name)} ({esc(number)})</option>" for id_, (name, number) in cfg.handover_to.items())
-        return (f"<form method='post' action='/calls/{cid}/handover'><label>If they ask for you, ring you on "
+            f"{esc(phone.name)} ({esc(phone.number)}{', ' + esc(phone.person) if phone.person else ''})</option>"
+            for id_, phone in cfg.handover_to.items())
+        return (f"<form method='post' action='/calls/{cid}/handover'><label>If they ask for you, ring "
                 f"<select name='to'><option value=''>no phone: the assistant carries on alone</option>{options}"
                 "</select></label> <button class='secondary'>Save</button></form>")
 
@@ -797,9 +801,10 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         )
         notes = "".join(f"<li>{esc(n)}</li>" for n in call["notes"] or [])
         other = "Caller" if inbound else "Callee"
+        on_owner_line = manager.handover_person(brief.get("transfer_to") or "") or cfg.owner_name
         lines = "".join(
             f"<div class='line {esc(who)}'><span class='who'>"
-            f"{'Agent' if who == 'agent' else esc(cfg.owner_name) if who == 'owner' else other}</span>{esc(text)}</div>"
+            f"{'Agent' if who == 'agent' else esc(on_owner_line) if who == 'owner' else other}</span>{esc(text)}</div>"
             for who, text in call["transcript"] or []
         )
         cid = call["id"]
