@@ -6,6 +6,7 @@ apart by loudness, standing in for what was said."""
 
 import asyncio
 import dataclasses
+import time
 import uuid
 
 import numpy as np
@@ -173,13 +174,13 @@ def loud_is_speech():
 
 
 async def start(tmp_path, speech, dialog, owner_answers=True, **changes):
-    cfg = dataclasses.replace(make_config(tmp_path), handover_to={"desk": "7001"}, agent_name="Jenny",
+    cfg = dataclasses.replace(make_config(tmp_path), handover_to={"handover_01": ("Desk", "7001")}, agent_name="Jenny",
                               agent_name_variants=("Jenni",), handover_answer_seconds=1, **changes)
     manager = CallManager(cfg, Database(cfg.data_dir), speech, dialog, None)
     server = await asyncio.start_server(manager.handle_audiosocket, "127.0.0.1", 0)
     manager.ari = pbx = Pbx(server.sockets[0].getsockname()[1], owner_answers)
     brief = Brief(goal="Change the address", callee="Insurer claims", opening_line="Hi, I'm Alex's assistant. Have you got a minute?",
-                  questions={"reference": "the reference number"}, transfer_to="desk")
+                  questions={"reference": "the reference number"}, transfer_to="handover_01")
     call = manager.start_call("+61 8 5550 1234", brief)
     # They answer "Hello?", hear the opening, and then say what they want.
     await until(lambda: said(call, "agent", "Have you got a minute"), what="the opening")
@@ -313,20 +314,40 @@ async def test_owner_says_carry_on_and_callee_hanging_up_ends_it(tmp_path, loud_
 
 @pytest.mark.asyncio
 async def test_transfer_to_must_be_a_name_the_server_knows(tmp_path):
-    cfg = dataclasses.replace(make_config(tmp_path), handover_to={"desk": "7001"})
+    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
     manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
     brief = lambda to: Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"}, transfer_to=to)
-    with pytest.raises(ValueError, match="HANDOVER_TO"):
+    with pytest.raises(ValueError, match=r"handover_01 \(Desk phone\); handover_02 \(Alex Mobile\)"):
         manager.start_call("7999", brief("0491 570 156"))  # a number of the client's choosing
-    with pytest.raises(ValueError, match="HANDOVER_TO"):
-        manager.start_call("7999", brief("mobile"))
-    assert manager.handover_number(brief("Desk ")) == "7001" and manager.handover_number(brief("")) is None
-    inbound = dataclasses.replace(brief("desk"), direction="inbound")
+    with pytest.raises(ValueError, match="HANDOVER phones"):
+        manager.start_call("7999", brief("mobile"))  # part of a name is not the name
+    assert manager.handover_number(brief(" desk  PHONE ")) == "7001" and manager.handover_number(brief("")) is None
+    assert manager.handover_number(brief("Handover_02")) == "0491 570 156"
+    # By name or by id, the call keeps the id: renaming the phone later doesn't lose it.
+    by_name = manager.start_call("7999", brief("alex mobile"), run_at=time.time() + 3600)
+    assert by_name.brief.transfer_to == "handover_02"
+    inbound = dataclasses.replace(brief("handover_01"), direction="inbound")
     assert manager.handover_number(inbound) is None
+    with pytest.raises(ValueError, match="HANDOVER phones"):
+        manager.start_call("7999", inbound)
     none_set = CallManager(dataclasses.replace(cfg, handover_to={}, data_dir=str(tmp_path / "n")),
                            Database(str(tmp_path / "n")), None, None, None)
     with pytest.raises(ValueError, match="none are set"):
         none_set.start_call("7999", brief("desk"))
+
+
+def test_handover_phones_come_from_numbered_settings():
+    from phone_agent.config import _handover_targets
+    env = {"HANDOVER_02": "Alex Mobile, 0491 570 156", "HANDOVER_01": " Desk  phone , 101", "HANDOVER_03": "",
+           "HANDOVER_ANSWER_SECONDS": "30", "HANDOVER_10": "Beach house, kitchen, 02 5550 0142"}
+    assert _handover_targets(env) == {"handover_01": ("Desk phone", "101"), "handover_02": ("Alex Mobile", "0491 570 156"),
+                                      "handover_10": ("Beach house, kitchen", "02 5550 0142")}
+    assert _handover_targets({}) == {}
+    with pytest.raises(RuntimeError, match="HANDOVER_01=Desk phone, 101"):
+        _handover_targets({"HANDOVER_01": "101"})
+    with pytest.raises(RuntimeError, match="used by another"):
+        _handover_targets({"HANDOVER_01": "Desk, 101", "HANDOVER_02": "desk, 102"})
 
 
 def test_name_at_the_edges_only():
@@ -625,6 +646,9 @@ class LoneSession:
     """Just enough of a call's session to run a handover against."""
     rate = 16000
 
+    async def _tts(self, text: str) -> bytes:
+        return bytes(640)
+
     def __init__(self, line):
         import types
 
@@ -634,6 +658,7 @@ class LoneSession:
         self.hung_up_legs: list[str] = []
         self.handover_seconds = 0.0
         self.owner_leg = None
+        self._hold_tone: list[bytes] = []
         self.outcomes: list[str] = []
         self.call = types.SimpleNamespace(id="c", owner="Alex", notes=[], transcript=[],
                                           add_transcript=lambda who, text, at=None: None,
@@ -734,3 +759,81 @@ async def test_an_answer_that_comes_after_the_owner_hung_up_is_not_spoken(tmp_pa
     assert dialog.requests == ["Jenny, what was the claim number?"]
     assert not said(call, "agent", "The claim number is four four two.")
     assert any("left the call" in n for n in call.notes)
+
+
+@pytest.mark.asyncio
+async def test_the_call_page_names_the_phone_and_its_number(tmp_path):
+    from starlette.testclient import TestClient
+
+    from phone_agent.server import build_app
+
+    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
+    manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
+    brief = Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"}, transfer_to="Alex mobile")
+    call = manager.start_call("7999", brief, run_at=time.time() + 3600)
+    client = TestClient(build_app(cfg, manager, manager.db, None, None, None).streamable_http_app())
+    page = client.get(f"/calls/{call.id}").text
+    assert "ring you on <b>Alex Mobile</b> (0491 570 156, handover_02)" in page
+    # The phone is taken out of the settings while the call waits: the page says so.
+    manager.cfg = dataclasses.replace(cfg, handover_to={"handover_01": phones["handover_01"]})
+    assert "no longer in the settings" in client.get(f"/calls/{call.id}").text
+    assert manager.handover_number(manager.calls[call.id].brief) is None
+
+
+@pytest.mark.asyncio
+async def test_the_phone_can_be_changed_while_the_call_waits(tmp_path):
+    from starlette.testclient import TestClient
+
+    from phone_agent.server import build_app
+
+    phones = {"handover_01": ("Desk phone", "7001"), "handover_02": ("Alex Mobile", "0491 570 156")}
+    cfg = dataclasses.replace(make_config(tmp_path), handover_to=phones)
+    manager = CallManager(cfg, Database(cfg.data_dir), None, None, None)
+    brief = Brief(goal="g", callee="c", opening_line="Hi, assistant", questions={"q": "q"})
+    call = manager.start_call("7999", brief, run_at=time.time() + 3600)
+    assert manager.set_transfer_to(call.id, "desk phone") is None and call.brief.transfer_to == "handover_01"
+    assert manager.db.get_call(call.id)["brief"]["transfer_to"] == "handover_01"  # survives a restart
+    assert "HANDOVER phones" in manager.set_transfer_to(call.id, "0491 570 999") and call.brief.transfer_to == "handover_01"
+    # The owner's page: the phones by name and number, the current one selected.
+    client = TestClient(build_app(cfg, manager, manager.db, None, None, None).streamable_http_app(), follow_redirects=False)
+    page = client.get(f"/calls/{call.id}").text
+    assert "<option value='handover_01' selected>Desk phone (7001)</option>" in page
+    assert client.post(f"/calls/{call.id}/handover", data={"to": "handover_02"}).status_code == 303
+    assert manager.handover_number(call.brief) == "0491 570 156"
+    assert client.post(f"/calls/{call.id}/handover", data={"to": ""}).status_code == 303
+    assert call.brief.transfer_to == "" and manager.handover_number(call.brief) is None
+    assert client.post(f"/calls/{call.id}/handover", data={"to": "0491 570 999"}).status_code == 409
+    # Once it is on the line it is too late.
+    call.status = "connected"
+    assert "too late" in manager.set_transfer_to(call.id, "handover_01")
+    assert "/handover" not in client.get(f"/calls/{call.id}").text
+    assert "no such call" in manager.set_transfer_to("nope", "handover_01")
+
+
+def test_the_hold_loop_has_a_spoken_line_every_twenty_seconds():
+    from phone_agent import handover
+
+    spoken = np.full(16000, 3000, dtype=np.int16).tobytes()  # one second
+    loop = handover.hold_loop(16000, spoken)
+    peaks = [int(np.abs(np.frombuffer(f, dtype=np.int16)).max()) for f in loop]
+    assert len(loop) == 50 * 23  # 20 s of notes, then a second of quiet, the line, a second of quiet
+    assert max(peaks[:1000]) < 1500 and sum(p > 1000 for p in peaks[:1000]) > 50  # the notes, five times
+    assert peaks[1000:1050] == [0] * 50 and peaks[1050:1100] == [3000] * 50 and peaks[1100:] == [0] * 50
+
+
+@pytest.mark.asyncio
+async def test_the_callee_on_hold_gets_the_loop_with_the_line(tmp_path, loud_is_speech):
+    from phone_agent import handover
+
+    manager, server, pbx, call = await start(tmp_path, Speech(["Can I speak to the customer?"], []), Dialog(),
+                                             owner_answers=False)
+    made = []
+    real = handover.hold_loop
+    handover.hold_loop = lambda rate, spoken: made.append(len(spoken)) or real(rate, spoken)
+    try:
+        await asyncio.wait_for(call.done.wait(), 30)
+    finally:
+        handover.hold_loop = real
+        server.close()
+    assert made == [320 * 10 * 2 * 2]  # both sentences of the line, synthesised once

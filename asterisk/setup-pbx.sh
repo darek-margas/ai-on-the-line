@@ -456,7 +456,7 @@ exten => s,1,NoOp(AI on the Line call ${AGENT_UUID})
  same => n,Hangup()
 
 ; [phone-agent-owner]: your own line when the agent brings you into a call
-; (HANDOVER_TO in its .env). It rings you over ARI; when you answer, your audio
+; (HANDOVER_01 and so on in its .env). It rings you over ARI; when you answer, your audio
 ; goes to the agent on a connection of its own. The two lines are never bridged
 ; here: the agent passes the audio across, so it knows which line a voice is on.
 [phone-agent-owner]

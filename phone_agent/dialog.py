@@ -273,7 +273,7 @@ class Brief:
     # Our side records the call: a recorded announcement that says theirs is
     # recorded gets a short notice back, and the model answers a person honestly.
     recording_notice: bool = False
-    # A name from the server's HANDOVER_TO: the owner can be rung there and
+    # The id of one of the server's HANDOVER phones: the owner can be rung there and
     # brought into the call. Empty: the call is the agent's alone.
     transfer_to: str = ""
     # A return call (campaigns.py): what the caller told the answering assistant

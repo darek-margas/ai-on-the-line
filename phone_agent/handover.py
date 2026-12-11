@@ -83,6 +83,9 @@ OWNER_LEFT = (
     "to talk to you earlier, ask once whether it's alright to finish this with you; if they refuse again, end "
     "the call with outcome \"declined\". Otherwise carry on with what is still open."
 )
+# Said to the person on hold, between the notes, so they know someone is still coming.
+HOLD_LINE = "Still getting {owner} for you. Thanks for holding."
+HOLD_LINE_EVERY = 5  # in four-second rounds of the hold tone: every 20 seconds
 JOINED_LINE = "{owner}'s on the line now. I'll stay on to help."
 PRIVATE = "[privately] "
 LEFT_MARK = "[the assistant stopped listening at {owner}'s request; it only carries the audio from here]"
@@ -207,6 +210,13 @@ def hold_tone(rate: int) -> list[bytes]:
     sound = np.concatenate([note(523.25), quiet, note(659.25)])
     loop = np.concatenate([sound, np.zeros(rate * 4 - len(sound))]).astype(np.int16).tobytes()
     return ass.split_frames(loop, rate)
+
+
+def hold_loop(rate: int, spoken: bytes) -> list[bytes]:
+    """The hold tone a few times over, then the spoken line in place of the
+    notes, with a second of quiet either side of it."""
+    quiet = bytes(2 * rate)  # one second of 16-bit samples
+    return hold_tone(rate) * HOLD_LINE_EVERY + ass.split_frames(quiet + spoken + quiet, rate)
 
 
 class Relay:
@@ -383,7 +393,19 @@ class Handover:
         self.split = split_sentences
         self.leg: OwnerLeg | None = None
         self.left = False  # the owner told the agent to leave: it only carries audio
+        self._hold_line: asyncio.Task | None = None  # kept so the task isn't collected mid-flight
         self._callee_lines: deque[tuple[str, float, float]] = deque(maxlen=8)  # text, began, transcribed
+
+    async def _add_hold_line(self) -> None:
+        """Have the hold line spoken once and put it in the loop the callee
+        hears. If speech synthesis is slow or down they keep the notes alone."""
+        s = self.s
+        try:
+            parts = [await s._tts(part) for part in self.split(self._event(HOLD_LINE))]
+        except Exception as exc:
+            log.warning("call %s: no spoken line on hold, the tone only: %r", self.call.id, exc)
+            return
+        s._hold_tone = hold_loop(s.rate, b"".join(parts))
 
     def _event(self, text: str, **more: Any) -> str:
         return text.format(owner=self.owner, **more)
@@ -392,8 +414,11 @@ class Handover:
         s, call = self.s, self.call
         await s._wait_drained(timeout=15)  # "I'll bring Alex in, one moment."
         started = s.handover_started = time.monotonic()
+        s._hold_tone_at = 0
         s.mode = "hold"
         call.add_transcript("agent", f"[put the callee on hold and rang {self.owner}]")
+        if len(s._hold_tone) <= len(hold_tone(s.rate)):  # not made yet on this call
+            self._hold_line = asyncio.create_task(self._add_hold_line())
         try:
             line = await s.bring_owner()
             if line is not None:

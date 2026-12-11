@@ -284,10 +284,11 @@ class CallManager:
         owner even if the number was approved before (a proposed return call).
         retries: dial again this many times, retry_minutes apart, if it doesn't connect."""
         normalize_number(phone, self.cfg.dial_rules)  # refuse before queueing
-        if brief.transfer_to and self.handover_number(brief) is None:
-            raise ValueError(f"transfer_to {brief.transfer_to!r} isn't one of this server's HANDOVER_TO names"
-                             + (f" ({', '.join(sorted(self.cfg.handover_to))})" if self.cfg.handover_to else
-                                ": none are set, so no call can bring the owner in"))
+        if brief.transfer_to:
+            target = self.handover_target(brief.transfer_to)
+            if target is None or brief.direction == "inbound":
+                raise ValueError(self.no_such_phone(brief.transfer_to))
+            brief.transfer_to = target[0]  # kept by id: a phone renamed later is still the same phone
         if hide_number and not self.can_hide_number:
             raise ValueError("can't hide the number: this server has no DIAL_HIDE_NUMBER_ENDPOINT or "
                              "DIAL_HIDE_NUMBER_PREFIX set")
@@ -1008,11 +1009,43 @@ class CallManager:
                     return call.connected.is_set()
         return call.connected.is_set()  # it may have connected during that last look
 
+    def handover_target(self, asked: str) -> tuple[str, str, str] | None:
+        """One of the server's HANDOVER phones as (id, name, number), found by
+        its id ("handover_01") or by its name, whatever the capitals."""
+        asked = " ".join((asked or "").lower().split())
+        for id_, (name, number) in (self.cfg.handover_to or {}).items():
+            if asked and asked in (id_, name.lower()):
+                return id_, name, number
+        return None
+
+    def no_such_phone(self, asked: str) -> str:
+        known = "; ".join(f"{id_} ({name})" for id_, (name, _) in (self.cfg.handover_to or {}).items())
+        return (f"transfer_to {asked!r} isn't one of this server's HANDOVER phones"
+                + (f": {known}" if known else ": none are set, so no call can bring the owner in"))
+
+    def set_transfer_to(self, call_id: str, asked: str) -> str | None:
+        """Change which phone a call may ring the owner on, or with "" take
+        that away, while it hasn't been dialled. None if done, else why not."""
+        call = self.calls.get(call_id)
+        if call is None or call.status in FINAL_STATUSES:
+            return "no such call waiting: it has ended or never existed"
+        if call.brief.direction == "inbound":
+            return "an incoming call never brings the owner in"
+        if call.status not in PENDING_STATUSES | {"queued"} or call.channel_id:
+            return "it is being dialled or is on the line: too late to change"
+        target = self.handover_target(asked)
+        if (asked or "").strip() and target is None:
+            return self.no_such_phone(asked)
+        call.brief.transfer_to = target[0] if target else ""
+        call.changed()
+        return None
+
     def handover_number(self, brief: Brief) -> str | None:
-        """The owner's number this call may ring, from HANDOVER_TO. None: it may not."""
+        """The owner's number this call may ring, from the HANDOVER settings. None: it may not."""
         if not brief.transfer_to or brief.direction == "inbound":
             return None
-        return (self.cfg.handover_to or {}).get(brief.transfer_to.strip().lower())
+        target = self.handover_target(brief.transfer_to)
+        return target[2] if target else None
 
     async def ring_owner(self, call: CallState):
         """Ring the owner on a second line for this call. Their line as

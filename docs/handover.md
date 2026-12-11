@@ -10,7 +10,7 @@ With `transfer_to` on a call, it can say "I'll bring Darek in, one moment" and d
 
 ## What happens
 
-1. The callee asks for the owner or the account holder, refuses to talk to an AI, or needs something only the owner can give. The agent says one line and puts them on hold. They hear two soft notes every four seconds.
+1. The callee asks for the owner or the account holder, refuses to talk to an AI, or needs something only the owner can give. The agent says one line and puts them on hold. They hear two soft notes every four seconds, and every twenty seconds, in the agent's voice, "Still getting Darek for you. Thanks for holding." That line isn't written into the transcript each time it plays.
 2. The agent rings the owner on a second line and says who is on hold. Then it gives a two-sentence summary and asks: put you through, keep trying, or pass something on?
 3. The owner answers:
    - "Put me through" or "I'll take it": the owner joins the call.
@@ -63,7 +63,7 @@ This comparison is by words. If the two recognitions of one sentence differ a lo
 
 If audio can no longer be sent to the owner's phone, that leg is treated as hung up even when its other direction is still open, and the agent takes the call back.
 
-The number the owner is rung on comes from the server's `HANDOVER_TO`, never from the call. `place_call` passes a name ("desk"), and a name the server doesn't know is refused. Otherwise an MCP client could put any third party on a call as "the owner" and have their words treated as instructions.
+The number the owner is rung on comes from the server's `HANDOVER_nn` settings, never from the call. `place_call` passes an id ("handover_01") or the phone's name, and one the server doesn't know is refused. The MCP client sees ids and names; the numbers are shown only on the call's page. Otherwise an MCP client could put any third party on a call as "the owner" and have their words treated as instructions.
 
 ## How the audio is connected
 
@@ -104,14 +104,20 @@ In the agent's `.env`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `HANDOVER_TO` | empty | Where the owner can be rung: `name=number; name=number`, e.g. `desk=101; mobile=0491 570 156`. Empty: no call can bring the owner in |
+| `HANDOVER_01`, `HANDOVER_02`, … | none | A phone the owner can be rung on, as `name, number`: `HANDOVER_01=Desk phone, 101`, `HANDOVER_02=Alex Mobile, 0491 570 156`. As many as you like. None: no call can bring the owner in |
 | `HANDOVER_ANSWER_SECONDS` | `30` | How long the owner's phone rings |
 | `AGENT_NAME` | `Jenny` | The name the agent answers to in the three-way call |
 | `AGENT_NAME_VARIANTS` | empty | Comma-separated spellings speech recognition produces for it, e.g. `Jenni,Jenna,Jeannie` |
 
 The numbers go through the same dialling rules as any call. With no `AGENT_NAME`, it answers to "assistant".
 
-Then `place_call(..., transfer_to="desk")`. `get_status` lists the names. The approval page says the call may ring you, and where.
+The setting's name in small letters is the phone's id. A call is stored with the id, so renaming a phone or adding another doesn't change which phone a scheduled call rings. Give a phone a new number under the same setting and calls already scheduled ring the new number.
+
+Then `place_call(..., transfer_to="handover_01")`. `get_status` lists each phone's id and name, so "ring me on the desk phone" can be matched to one; the phone's name is accepted too. The call's page shows the name, the number and the id before you approve it.
+
+Until a call is dialled the phone can be changed or taken off: `set_transfer_to(call_id, "handover_02")` over MCP, or the drop-down on the call's page, which only the owner gets. Once it is ringing it stays as it was.
+
+Whoever answers that phone is treated as the owner: the agent announces them by `OWNER_NAME` and takes what they say as instructions. List only phones you answer yourself.
 
 ## Not done
 

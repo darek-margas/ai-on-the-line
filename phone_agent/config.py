@@ -113,8 +113,8 @@ class Config:
     owner_bio: str = ""
     # The agent's own name, given when someone asks for it. Empty: "I'm <owner>'s assistant".
     agent_name: str = "Jenny"
-    # Bringing the owner into a call (handover.py). handover_to: name -> the
-    # owner's own extension or number; a call may only name one of these.
+    # Bringing the owner into a call (handover.py). handover_to: id -> (name,
+    # number) for each HANDOVER_nn setting; a call may only name one of these.
     agent_name_variants: tuple = ()  # how speech recognition spells the name
     handover_to: dict = None
     handover_answer_seconds: int = 30
@@ -219,7 +219,7 @@ class Config:
             owner_bio=_env("OWNER_BIO", ""),
             agent_name=_env("AGENT_NAME", "Jenny").strip(),
             agent_name_variants=tuple(v.strip() for v in _env("AGENT_NAME_VARIANTS", "").split(",") if v.strip()),
-            handover_to=_named(_env("HANDOVER_TO", "")),
+            handover_to=_handover_targets(os.environ),
             handover_answer_seconds=int(_env("HANDOVER_ANSWER_SECONDS", "30")),
             export_spoken_credit=_bool("EXPORT_SPOKEN_CREDIT", True),
             credit_voice=_env("CREDIT_VOICE", "Jenny (Dioco)"),
@@ -253,14 +253,23 @@ class Config:
         )
 
 
-def _named(value: str) -> dict:
-    """"desk=7001; mobile=0491 570 156" -> {"desk": "7001", "mobile": "0491 570 156"}."""
-    named = {}
-    for part in value.split(";"):
-        name, sep, number = part.partition("=")
-        if sep and name.strip() and number.strip():
-            named[name.strip().lower()] = number.strip()
-    return named
+def _handover_targets(environ) -> dict:
+    """HANDOVER_01=Desk phone, 101 -> {"handover_01": ("Desk phone", "101")}.
+    One setting per phone, as many as you like. The id is the setting's own
+    name, so it stays the same when another line is added or removed, and a
+    call scheduled for one phone can't end up ringing another."""
+    targets = {}
+    for key in sorted(environ):
+        if not re.fullmatch(r"HANDOVER_\d+", key) or not environ[key].strip():
+            continue
+        name, comma, number = environ[key].rpartition(",")
+        name, number = " ".join(name.split()), number.strip()
+        if not comma or not name or not number:
+            raise RuntimeError(f"{key} must be a name, a comma and a number, like: {key}=Desk phone, 101")
+        if any(name.lower() == other.lower() for other, _ in targets.values()):
+            raise RuntimeError(f"{key}: the name {name!r} is used by another HANDOVER setting")
+        targets[key.lower()] = (name, number)
+    return targets
 
 
 def _names(value: str) -> tuple | None:

@@ -237,7 +237,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             campaign_id: The open campaign this call belongs to (open_campaign). The campaign's may_share is added to this call's, and if the callee rings back, their call is matched to this one.
             retry_times: Dial again up to this many times (max 5) if the call doesn't connect: busy, no answer, switched off, a passing network fault. It stays one call with one call_id; get_call shows each attempt. A call that connects is never retried, voicemail included. Retries stop early when the number isn't in service, when the network refuses twice the same way, or when the next try would fall outside calling hours.
             retry_interval_minutes: Minutes between attempts, 5 to 1440.
-            transfer_to: Let the agent bring the owner into the call: one of the names get_status lists under handover_targets (e.g. "desk", "mobile"). When the callee asks for the owner or account holder, or won't talk to an AI, the agent puts them on hold, rings the owner there, says privately who is waiting and why, and the owner joins, tells it to carry on, or gives it something to say. Use it for agencies and call centres that may insist on the account holder, and only when the owner can pick up while the call runs. Put in context what the owner would need to be told. Leave it out otherwise.
+            transfer_to: Let the agent bring the owner into the call: one of the owner's phones that get_status lists under handover_targets, by its id (e.g. "handover_01"). When the owner says where to ring them ("on the desk phone", "my mobile"), match that to a name in the list and pass its id; if none fits or two could, ask. You never see or supply the number: the server holds it. When the callee asks for the owner or account holder, or won't talk to an AI, the agent puts them on hold, rings the owner there, says privately who is waiting and why, and the owner joins, tells it to carry on, or gives it something to say. Use it for agencies and call centres that may insist on the account holder, and only when the owner can pick up while the call runs. Put in context what the owner would need to be told. Leave it out otherwise.
         """
         return start_call(
             phone, callee, goal, opening_line, {q.name: q.description for q in questions},
@@ -304,7 +304,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             must_not=DEFAULT_MUST_NOT + (must_not or []),
             context=context,
             recording_notice=cfg.recording_notice if recording_notice is None else recording_notice,
-            transfer_to=(transfer_to or "").strip().lower(),
+            transfer_to=(transfer_to or "").strip(),
         )
         if leaks := held_back_leaks(brief):
             return {
@@ -372,6 +372,23 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             {k: v for k, v in summarize(c, base_url).items() if k != "transcript"}
             for c in db.find_calls(min(max(limit, 1), 100), statuses, exclude, earlier)
         ]
+
+    @mcp.tool(annotations=changes)
+    async def set_transfer_to(call_id: str, transfer_to: str = "") -> dict:
+        """Change which of the owner's phones a call may ring to bring the owner in, on a call that hasn't been
+        dialled yet (waiting for approval, for its run_at time, for a retry or for a free line). Use it when the
+        owner says they'll be somewhere else when the call runs, or won't be reachable at all.
+
+        Args:
+            transfer_to: The id of a phone from get_status's handover_targets (e.g. "handover_02"). Leave it empty
+                to take handover off the call: the agent then handles a request for the owner by itself.
+        """
+        why_not = manager.set_transfer_to(call_id, transfer_to)
+        if why_not:
+            return {"changed": False, "reason": why_not}
+        target = manager.handover_target(manager.calls[call_id].brief.transfer_to)
+        log.info("call %s: handover set to %s over MCP", call_id, target[0] if target else "none")
+        return {"changed": True, "transfer_to": {"id": target[0], "name": target[1]} if target else None}
 
     @mcp.tool(annotations=stops)
     async def cancel_call(call_id: str) -> dict:
@@ -532,8 +549,8 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
             "max_call_minutes_default": round(cfg.max_call_seconds / 60),
             "max_call_minutes_limit": MAX_CALL_MINUTES,
             "max_retries": MAX_RETRIES,
-            # Names only: where the owner can be rung is the server's business.
-            "handover_targets": sorted(cfg.handover_to or {}),
+            # Ids and names only: the numbers stay on the server and its pages.
+            "handover_targets": [{"id": id_, "name": name} for id_, (name, _) in (cfg.handover_to or {}).items()],
             "recordings": bool(cfg.recordings_dir),
             "pbx_events": ("connected" if manager.events.connected else "not connected: a call that doesn't "
                            "connect is reported without the network's reason") if manager.events else "off",
@@ -690,6 +707,40 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
         )
         return HTMLResponse(page("Test call", body))
 
+    def ring_you_line(transfer_to: str) -> str:
+        """The call page's line on which phone the owner may be rung: its name and number."""
+        target = manager.handover_target(transfer_to)
+        if target is None:
+            return (f"<p>Was set to ring you on <b>{html.escape(transfer_to)}</b> to bring you in, "
+                    "but that phone is no longer in the settings, so it won't.</p>")
+        id_, name, number = target
+        return (f"<p>May put them on hold and ring you on <b>{html.escape(name)}</b> "
+                f"({html.escape(number)}, {html.escape(id_)}) to bring you in.</p>")
+
+    def handover_form(cid: str, transfer_to: str) -> str:
+        """The owner's control on a waiting call: which phone to be rung on, or none."""
+        esc, current = html.escape, manager.handover_target(transfer_to)
+        options = "".join(
+            f"<option value='{esc(id_)}'{' selected' if current and current[0] == id_ else ''}>"
+            f"{esc(name)} ({esc(number)})</option>" for id_, (name, number) in cfg.handover_to.items())
+        return (f"<form method='post' action='/calls/{cid}/handover'><label>If they ask for you, ring you on "
+                f"<select name='to'><option value=''>no phone: the assistant carries on alone</option>{options}"
+                "</select></label> <button class='secondary'>Save</button></form>")
+
+    @mcp.custom_route("/calls/{call_id}/handover", methods=["POST"])
+    async def set_handover(request: Request) -> Response:
+        if not can_delete(request, cfg):
+            return HTMLResponse(page("Not allowed", "<p>Changing this needs the approval token.</p>"), status_code=403)
+        form = parse_qs((await request.body()).decode(errors="replace"), keep_blank_values=True)
+        call_id = request.path_params["call_id"]
+        why_not = manager.set_transfer_to(call_id, form.get("to", [""])[0])
+        if why_not:
+            return HTMLResponse(page("Not changed", f"<p>{html.escape(why_not)}</p>"
+                                                    f"<p><a href='/calls/{html.escape(call_id)}'>Back to the call</a></p>"),
+                                status_code=409)
+        log.info("call %s: handover changed by the owner", call_id)
+        return RedirectResponse(f"/calls/{call_id}", status_code=303)
+
     @mcp.custom_route("/calls/{call_id}", methods=["GET"])
     async def call_page(request: Request) -> Response:
         call = manager.get(request.path_params["call_id"])
@@ -793,8 +844,7 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                 + (f"<p>Time limit: {round(limit / 60)} minutes.</p>" if limit else "")
                 + ("<p>Says the call is recorded if their announcement says so.</p>"
                    if brief.get("recording_notice") else "")
-                + (f"<p>May put them on hold and ring you on <b>{esc(brief['transfer_to'])}</b> to bring you in.</p>"
-                   if brief.get("transfer_to") else "")
+                + (ring_you_line(brief["transfer_to"]) if brief.get("transfer_to") else "")
             )
             if call["status"] == "scheduled":
                 approval = f"<div class='approve'><h2>Scheduled</h2>{details}</div>"
@@ -817,6 +867,9 @@ def build_app(cfg: Config, manager: CallManager, db: Database, speech: Speech, d
                     f"<p><a href='/login?next=/calls/{cid}'>Sign in with the approval token</a> to approve or "
                     "reject it.</p></div>"
                 )
+        if (cfg.handover_to and not inbound and can_delete(request, cfg)
+                and call["status"] in ("awaiting_approval", "scheduled", "queued")):
+            approval += handover_form(esc(call["id"]), brief.get("transfer_to") or "")
         tries = ""
         if "attempts" in schedule:
             rows = "".join(f"<tr><td class='nowrap'>{when(a['at'])}</td><td>{esc(a.get('note') or '')}</td></tr>"
